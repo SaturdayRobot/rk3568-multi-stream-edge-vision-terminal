@@ -1,8 +1,8 @@
-# systemd service unit: RK3568 双路视频三模型推理服务
+# systemd service unit: RK3568 六路视频三模型推理服务
 # 安装路径: /etc/systemd/system/rk_video_ai.service
 
 [Unit]
-Description=RK3568 dual-video three-model inference service
+Description=RK3568 six-source 2x3 mosaic inference service
 # 等待网络就绪、MQTT Broker 和 3A 服务完成初始化后再启动本服务
 After=network-online.target mosquitto.service rkaiq_3A.service
 Wants=network-online.target mosquitto.service rkaiq_3A.service
@@ -18,13 +18,13 @@ WorkingDirectory=/userdata/rk3568_inspection_terminal/bin
 Environment=EDGE_SENSOR_CONFIG=/userdata/rk3568_inspection_terminal/config/sensors.ini
 # 可选的环境变量覆盖文件，前缀 "-" 表示文件不存在时不报错
 EnvironmentFile=-/etc/default/rk3568-inspection
-# 启动前等待 10 秒，确保网络、MQTT Broker 等依赖服务完全就绪
-ExecStartPre=/bin/sleep 10
+# 依赖服务已由 After/Wants 排序；保留 3 秒给 ISP 和网卡完成最终就绪。
+ExecStartPre=/bin/sleep 3
 ExecStart=/userdata/rk3568_inspection_terminal/bin/rk3568_inspection_terminal
 # 仅在异常退出时重启（非零退出码或信号终止），正常退出不重启
 Restart=on-failure
 # 以下值不要使用行尾注释，旧版 systemd 会把注释当作值的一部分。
-RestartSec=10
+RestartSec=3
 TimeoutStopSec=30
 KillSignal=SIGTERM
 LimitNOFILE=4096

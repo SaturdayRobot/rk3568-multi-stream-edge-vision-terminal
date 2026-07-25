@@ -1,0 +1,30 @@
+# Windows MediaMTX：只模拟 5 台工业 RTSP 网络摄像头，供 RK3568 拉取。
+logLevel: info
+
+rtsp: yes
+rtspAddress: :8555
+rtspTransports: [tcp]
+
+# 当前链路只使用 RTSP，关闭无关协议以减少端口和排障范围。
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+moq: no
+
+paths:
+  camera1:
+    source: publisher
+    overridePublisher: yes
+  camera2:
+    source: publisher
+    overridePublisher: yes
+  camera3:
+    source: publisher
+    overridePublisher: yes
+  camera4:
+    source: publisher
+    overridePublisher: yes
+  camera5:
+    source: publisher
+    overridePublisher: yes

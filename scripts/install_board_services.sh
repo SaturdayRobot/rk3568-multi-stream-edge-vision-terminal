@@ -58,7 +58,7 @@ fi
 
 # --- 输出部署摘要 ---
 echo "Mosquitto: mqtt://127.0.0.1:1883"
-echo "External input:   tcp://0.0.0.0:5000 (Windows FFmpeg MPEG-TS)"
+echo "Windows inputs:   rtsp://192.168.137.1:8555/camera1 ... /camera5"
 echo "WSL publish:      rtsp://192.168.137.1:8554/result"
 echo "WSL WebRTC page:  http://192.168.137.1:8889/result"
 echo "Autostart dependencies: mosquitto + rkaiq_3A"

@@ -476,7 +476,7 @@ bool StreamingManager::initializeRTSP() {
         return false;                        // 创建格式上下文失败
     }
 
-    const int fps = (config_.fps > 0) ? config_.fps : 25;  // 默认 25fps
+    const int fps = (config_.fps > 0) ? config_.fps : 30;  // 默认 30fps
     auto* native_mpp = new MppH264Encoder();                // 创建原生 MPP 编码器
     if (native_mpp->initialize(config_.width, config_.height, fps, config_.bitrate)) { // 初始化编码器
         AVStream* stream = avformat_new_stream(fmt_ctx, nullptr);  // 创建视频流

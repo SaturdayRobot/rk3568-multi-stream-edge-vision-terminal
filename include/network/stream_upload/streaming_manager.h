@@ -39,7 +39,7 @@ struct StreamingConfig {
     std::string rtsp_url;           ///< RTSP推流地址
     int width = 1280;              ///< 推流分辨率宽度
     int height = 720;               ///< 推流分辨率高度
-    int fps = 25;                   ///< 推流帧率
+    int fps = 30;                   ///< 推流帧率
     int bitrate = 2000000;          ///< 推流码率
     bool enable_rtsp = true;        ///< 是否启用RTSP推流
     int max_queue_size = 3;         ///< 推流队列最大深度
