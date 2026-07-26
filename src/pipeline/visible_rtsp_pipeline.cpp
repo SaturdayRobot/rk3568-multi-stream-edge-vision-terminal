@@ -30,12 +30,15 @@
 #include <chrono>       // 高精度时间测量
 #include <cstring>      // 字符串操作
 #include <iostream>     // 控制台输出
+#include <limits>       // std::numeric_limits
 #include <utility>      // std::move
 
 #include <opencv2/imgproc.hpp>           // OpenCV 图像处理
 
-#include "pipeline/inference_service.h"  // AI 推理服务
-#include "pipeline/rga_preprocessor.h"   // RGA 硬件预处理
+#include "pipeline/inference_scheduler.h" // 中央推理调度器
+#include "pipeline/inference_service.h"   // AI 推理服务
+#include "pipeline/result_store.h"        // 中央结果存储
+#include "pipeline/rga_preprocessor.h"    // RGA 硬件预处理
 #include "pipeline/detection_stabilizer.h" // 检测结果稳定器（去抖/滤波）
 #include "utils/thread_runtime.h"         // 线程运行时设置
 
@@ -101,6 +104,48 @@ std::uint64_t VisibleRtspPipeline::decodedDropTotal() const {
     return loader_->droppedTotalCount();
 }
 
+std::uint64_t VisibleRtspPipeline::decodedLatencyDropTotal() const {
+    if (!loader_) {
+        return 0;
+    }
+    return loader_->droppedLatencyCount();
+}
+
+std::uint32_t VisibleRtspPipeline::decodedDescriptorCapacity() const {
+    return loader_
+        ? static_cast<std::uint32_t>(loader_->descriptorCapacity()) : 0;
+}
+
+std::uint32_t VisibleRtspPipeline::decodedDescriptorInUse() const {
+    return loader_
+        ? static_cast<std::uint32_t>(loader_->descriptorInUse()) : 0;
+}
+
+std::uint32_t VisibleRtspPipeline::decodedDescriptorHighWatermark() const {
+    return loader_
+        ? static_cast<std::uint32_t>(loader_->descriptorHighWatermark()) : 0;
+}
+
+std::uint64_t VisibleRtspPipeline::decodedDescriptorExhaustedTotal() const {
+    return loader_ ? loader_->descriptorExhaustedCount() : 0;
+}
+
+std::uint64_t VisibleRtspPipeline::mppBufferUsageBytes() const {
+    return loader_ ? loader_->mppBufferUsageBytes() : 0;
+}
+
+std::uint64_t VisibleRtspPipeline::mppBufferFrameSizeBytes() const {
+    return loader_ ? loader_->mppBufferFrameSizeBytes() : 0;
+}
+
+std::uint32_t VisibleRtspPipeline::mppBufferLimit() const {
+    return loader_ ? loader_->mppBufferLimit() : 0;
+}
+
+std::uint32_t VisibleRtspPipeline::mppAllocatedBufferEstimate() const {
+    return loader_ ? loader_->mppAllocatedBufferEstimate() : 0;
+}
+
 /**
  * @brief 析构函数，安全停止可见光 RTSP 处理管道
  *
@@ -134,7 +179,7 @@ void VisibleRtspPipeline::setInferenceCallback(InferenceCallback cb) {
  * @brief 设置流 ID
  * @param id 流 ID，用于标识不同的数据流（在多管线场景下区分来源）
  */
-void VisibleRtspPipeline::setStreamId(int id) {
+void VisibleRtspPipeline::setStreamId(StreamId id) {
     stream_id_ = id;
 }
 
@@ -161,6 +206,7 @@ bool VisibleRtspPipeline::loadFromIni(const std::string& path, VisibleRtspPipeli
     out.url = cfg.getString(section, "url", "");                             // RTSP 源地址
     out.pull_interval_ms = cfg.getInt(section, "pull_interval_ms", 10);      // 拉流间隔（毫秒）
     out.loader_max_ready_depth = cfg.getInt(section, "loader_max_ready_depth", 4); // 解码帧队列最大深度
+    out.loader_target_ready_depth = cfg.getInt(section, "loader_target_ready_depth", 1);
     out.loader_rtbufsize_bytes = cfg.getInt(section, "loader_rtbufsize_bytes", 1048576); // 接收缓冲区大小（字节）
     out.loader_stimeout_us = cfg.getInt(section, "loader_stimeout_us", 2000000); // 流超时时间（微秒）
     out.loader_max_delay_us = cfg.getInt(section, "loader_max_delay_us", 100000);  // 最大延迟（微秒）
@@ -189,12 +235,17 @@ bool VisibleRtspPipeline::start() {
     }
 
     // 清除检测缓存（上次运行的可能已过期）
-    detection_cache_valid_ = false;
+    detection_cache_.clear();
 
     // 步骤 2: 关键配置校验
     // 必须有输入源地址才能启动
     if (config_.url.empty()) {
         std::cerr << "[VisRtspPipeline] Start failed: Source URL is empty" << std::endl;
+        return false;
+    }
+    if (!isValidStreamId(stream_id_)) {
+        std::cerr << "[VisRtspPipeline] Start failed: Invalid stream identity"
+                  << std::endl;
         return false;
     }
 
@@ -209,11 +260,15 @@ bool VisibleRtspPipeline::start() {
 
     // 步骤 4: 硬件拉流引擎初始化 (StreamLoader 内部包含 FFmpeg 拉流与 MPP 硬件解码)
     // 实例化 StreamLoader 对象，传入流地址和流 ID
-    loader_ = std::make_unique<StreamLoader>(const_cast<char*>(config_.url.c_str()), stream_id_);
+    loader_ = std::make_unique<StreamLoader>(
+        const_cast<char*>(config_.url.c_str()),
+        static_cast<int>(stableStreamValue(stream_id_)));
 
     // 配置拉流器的运行时选项
     StreamLoader::RuntimeOptions loader_options;
     loader_options.max_ready_depth = static_cast<size_t>(std::max(1, config_.loader_max_ready_depth)); // 就绪队列深度
+    loader_options.target_ready_depth =
+        static_cast<size_t>(std::max(0, config_.loader_target_ready_depth));
     loader_options.rtbufsize_bytes = config_.loader_rtbufsize_bytes;   // FFmpeg 接收缓冲大小
     loader_options.stimeout_us = config_.loader_stimeout_us;           // 流超时
     loader_options.max_delay_us = config_.loader_max_delay_us;         // 最大延迟
@@ -230,7 +285,7 @@ bool VisibleRtspPipeline::start() {
         if (loader_) {
             // open/read/reconnect 全部在本线程执行。TCP listener 等待 Windows
             // 连接时不会阻塞 IMX415、Mosaic 或主程序生命周期。
-            (*loader_)();
+            (*loader_)();// 调用 StreamLoader 的 operator()，进入拉流解码循环-->要注意是非常规写法这是拉流的run()函数
         }
     });
 
@@ -241,12 +296,9 @@ bool VisibleRtspPipeline::start() {
         processingLoop(); // 进入主处理循环
     });
 
-    // ---- 线程池 C: 负责异步 NPU 推理（可选） ----
-    if (config_.inference.enable && inference_service_) {
-        inference_thread_ = std::thread(&VisibleRtspPipeline::inferenceLoop, this);
-    }
-
-    std::cout << "[VisRtspPipeline] Pipeline (ID:" << stream_id_ << ") started successfully" << std::endl;
+    std::cout << "[VisRtspPipeline] Pipeline (ID:"
+              << static_cast<int>(stableStreamValue(stream_id_))
+              << ") started successfully" << std::endl;
     return true;
 }
 
@@ -265,7 +317,6 @@ void VisibleRtspPipeline::stop() {
     // 停止顺序遵循"先打停止标记，再停上游生产者，再等消费者退出"的原则，
     // 这样可以避免 processingLoop 卡在等待新帧，而 StreamLoader 已经被提前析构。
     running_ = false;          // 原子标志：通知所有线程退出
-    inference_cv_.notify_all(); // 唤醒推理线程（如果正在等待）
 
     // ---- 第二步：停止生产者 ----
     if (loader_) {
@@ -279,18 +330,8 @@ void VisibleRtspPipeline::stop() {
     if (processing_thread_.joinable()) {
         processing_thread_.join(); // 等待处理线程
     }
-    if (inference_thread_.joinable()) {
-        inference_thread_.join(); // 等待推理线程
-    }
 
-    // ---- 第四步：清理推理残余状态 ----
-    {
-        std::lock_guard<std::mutex> lock(inference_mutex_);
-        inference_pending_ = false;    // 清除待处理标志
-        pending_inference_ = {};       // 清空待推理任务
-    }
-
-    // ---- 第五步：释放拉流器 ----
+    // ---- 第四步：释放拉流器 ----
     loader_.reset();
 }
 
@@ -337,7 +378,7 @@ void VisibleRtspPipeline::processingLoop() {
             }
         }
 
-        // RAII 守卫：离开作用域时自动归还帧引用
+        // RAII 守卫：离开作用域时自动归还帧引用--确保 MPP 缓冲池不会泄漏
         DecodedFrameGuard guard{loader_.get(), desc_id};
 
         // 更新采集统计
@@ -348,6 +389,16 @@ void VisibleRtspPipeline::processingLoop() {
 
         // ---- 记录帧时间戳 ----
         auto now = std::chrono::steady_clock::now();                                // 单调时钟（用于计算间隔）
+        if (hw_desc.ready_mono_ns > 0) {
+            const int64_t dequeue_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                now.time_since_epoch()).count();
+            const int64_t ready_age_ms =
+                std::max<int64_t>(0, dequeue_ns - hw_desc.ready_mono_ns) / 1000000LL;
+            decoded_ready_age_ms_.store(
+                static_cast<std::uint32_t>(std::min<int64_t>(
+                    ready_age_ms, std::numeric_limits<std::uint32_t>::max())),
+                std::memory_order_relaxed);
+        }
         auto timestamp = std::chrono::system_clock::now();                          // 系统时钟（对外时间戳）
         const int64_t now_mono_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count();
@@ -400,17 +451,107 @@ void VisibleRtspPipeline::processingLoop() {
         // ---- 调度异步 NPU 推理 ----
         // 显示转换结束后再把硬件帧引用交给异步推理，避免 RGA 与 MPP 回收并发访问。
         // 按 inference_interval_ms 间隔提交推理任务。
-        if (config_.inference.enable && inference_service_ && hw_desc.valid() &&
+        // ---- 调度异步 NPU 推理 ----
+        // 显示转换结束后再把硬件帧引用交给异步推理，避免 RGA 与 MPP 回收并发访问。
+        // 按 inference_interval_ms 间隔提交推理任务。
+        if (config_.inference.enable && hw_desc.valid() &&
             (last_submit.time_since_epoch().count() == 0 ||
              std::chrono::duration_cast<std::chrono::milliseconds>(now - last_submit).count() >=
                  config_.inference.interval_ms)) {
-            {
-                std::lock_guard<std::mutex> lock(inference_mutex_);
-                // frame_hold 共享令牌独立保活 DMA 缓冲；覆盖旧任务时自动释放旧令牌
-                pending_inference_ = InferenceTask{hw_desc, timestamp, capture_mono_ns}; // 打包推理任务
-                inference_pending_ = true; // 设置待处理标志
+            if (scheduler_ && inference_service_) {
+                auto coco_entry = inference_service_->modelEntry(InferenceModelId::Coco);
+                auto coco_handle = inference_service_->modelHandle(InferenceModelId::Coco);
+                if (coco_entry && coco_handle && coco_entry->context_state == ModelContextState::Ready) {
+                    InferenceJob job;
+                    job.stream_id = stream_id_; // desc.stream_id = stream_id_
+                    job.frame_id = ++frame_seq_;
+                    job.capture_mono_ns = capture_mono_ns;
+                    job.model_handle = coco_handle;
+                    job.model_generation = coco_entry->generation;
+                    job.task_class = InferenceTaskClass::Person;
+                    job.release_ns = capture_mono_ns;
+                    job.deadline_ns = capture_mono_ns + 150000000LL;  // 150ms 截止期
+                    job.expire_ns = capture_mono_ns + 300000000LL;    // 300ms 过期
+                    job.estimated_cost_us = 15000;                    // 预估 15ms 耗时
+
+                    job.frame.dma_fd = hw_desc.dma_fd;
+                    job.frame.width = static_cast<std::uint32_t>(hw_desc.width);
+                    job.frame.height = static_cast<std::uint32_t>(hw_desc.height);
+                    job.frame.width_stride = static_cast<std::uint32_t>(hw_desc.width_stride);
+                    job.frame.height_stride = static_cast<std::uint32_t>(hw_desc.height_stride);
+                    job.frame.buffer_size = hw_desc.buffer_size;
+                    job.frame.pixel_format = hw_desc.format == MPP_FMT_YUV422SP
+                        ? InferencePixelFormat::Nv16
+                        : InferencePixelFormat::Nv12;
+                    job.frame.rotation = 0;
+                    job.frame.lease = hw_desc.frame_hold;
+
+                    const auto validation = validateInferenceJob(job);
+                    const auto status = scheduler_->submit(std::move(job), capture_mono_ns);
+                    if (status != SchedulerSubmitStatus::Added &&
+                        status != SchedulerSubmitStatus::Replaced &&
+                        (frame_seq_ <= 3 || frame_seq_ % 120 == 0)) {
+                        std::cerr << "[SchedulerSubmit] stream="
+                                  << stableStreamValue(stream_id_)
+                                  << " task=person status="
+                                  << schedulerSubmitStatusName(status)
+                                  << " validation=" << inferenceJobValidationName(validation)
+                                  << " fd=" << hw_desc.dma_fd
+                                  << " size=" << hw_desc.buffer_size
+                                  << " geometry=" << hw_desc.width << 'x'
+                                  << hw_desc.height << " stride="
+                                  << hw_desc.width_stride << 'x'
+                                  << hw_desc.height_stride << '\n';
+                    }
+                }
+
+                // 提交 PPE 推理任务（person + PPE 独立推理）
+                auto ppe_entry = inference_service_->modelEntry(InferenceModelId::Ppe);
+                auto ppe_handle = inference_service_->modelHandle(InferenceModelId::Ppe);
+                if (ppe_entry && ppe_handle && ppe_entry->context_state == ModelContextState::Ready) {
+                    InferenceJob ppe_job;
+                    ppe_job.stream_id = stream_id_;
+                    ppe_job.frame_id = frame_seq_;  // 与 Person 同一帧
+                    ppe_job.capture_mono_ns = capture_mono_ns;
+                    ppe_job.model_handle = ppe_handle;
+                    ppe_job.model_generation = ppe_entry->generation;
+                    ppe_job.task_class = InferenceTaskClass::Ppe;
+                    ppe_job.release_ns = capture_mono_ns;
+                    ppe_job.deadline_ns = capture_mono_ns + 200000000LL;  // PPE 允许稍长截止期
+                    ppe_job.expire_ns = capture_mono_ns + 350000000LL;    // 350ms 过期
+                    ppe_job.estimated_cost_us = 18000;                    // PPE 模型预估 18ms
+
+                    ppe_job.frame.dma_fd = hw_desc.dma_fd;
+                    ppe_job.frame.width = static_cast<std::uint32_t>(hw_desc.width);
+                    ppe_job.frame.height = static_cast<std::uint32_t>(hw_desc.height);
+                    ppe_job.frame.width_stride = static_cast<std::uint32_t>(hw_desc.width_stride);
+                    ppe_job.frame.height_stride = static_cast<std::uint32_t>(hw_desc.height_stride);
+                    ppe_job.frame.buffer_size = hw_desc.buffer_size;
+                    ppe_job.frame.pixel_format = hw_desc.format == MPP_FMT_YUV422SP
+                        ? InferencePixelFormat::Nv16
+                        : InferencePixelFormat::Nv12;
+                    ppe_job.frame.rotation = 0;
+                    ppe_job.frame.lease = hw_desc.frame_hold;
+
+                    const auto validation = validateInferenceJob(ppe_job);
+                    const auto status = scheduler_->submit(std::move(ppe_job), capture_mono_ns);
+                    if (status != SchedulerSubmitStatus::Added &&
+                        status != SchedulerSubmitStatus::Replaced &&
+                        (frame_seq_ <= 3 || frame_seq_ % 120 == 0)) {
+                        std::cerr << "[SchedulerSubmit] stream="
+                                  << stableStreamValue(stream_id_)
+                                  << " task=ppe status="
+                                  << schedulerSubmitStatusName(status)
+                                  << " validation=" << inferenceJobValidationName(validation)
+                                  << " fd=" << hw_desc.dma_fd
+                                  << " size=" << hw_desc.buffer_size
+                                  << " geometry=" << hw_desc.width << 'x'
+                                  << hw_desc.height << " stride="
+                                  << hw_desc.width_stride << 'x'
+                                  << hw_desc.height_stride << '\n';
+                    }
+                }
             }
-            inference_cv_.notify_one(); // 唤醒推理线程
             last_submit = now;          // 更新上次提交时间
         }
 
@@ -425,24 +566,95 @@ void VisibleRtspPipeline::processingLoop() {
         overlay.frames_captured = metrics_.frames_in.load(std::memory_order_relaxed);      // 累计采集帧数
         overlay.frames_dropped = metrics_.frames_dropped.load(std::memory_order_relaxed) +
                                  loader_->droppedTotalCount();                             // 累计丢弃帧数
+        overlay.t0_capture_mono_ns = capture_mono_ns;
+        overlay.t2_mpp_dec_mono_ns = hw_desc.ready_mono_ns;
 
-        // ---- 融合检测缓存结果（最近 kMaxReuseDetectionMs 毫秒内的检测结果） ----
-        {
+        // ---- 融合检测结果（优先中央 ResultStore，回退本地 detection_cache_） ----
+        bool fetched_from_result_store = false;
+        bool has_valid_detection = false;  // 标记是否有新鲜推理结果，不要求画面内有目标
+        if (result_store_ && inference_service_) {
+            auto fetch_latest = [&](InferenceModelId model_id,
+                                    InferenceTaskClass task_class,
+                                    std::size_t detection_slot) {
+                if (detection_slot >= overlay.detections.size()) return false;
+                auto entry = inference_service_->modelEntry(model_id);
+                auto handle = inference_service_->modelHandle(model_id);
+                if (!entry || !handle) return false;
+                auto record_opt = result_store_->latest(
+                    stream_id_, task_class, handle, entry->generation);
+                if (!record_opt.has_value()) return false;
+
+                const auto& rec = record_opt.value();
+                if (capture_mono_ns < rec.capture_mono_ns ||
+                    capture_mono_ns - rec.capture_mono_ns >
+                        kMaxReuseDetectionMs * 1000000LL) {
+                    return false;
+                }
+                overlay.detections[detection_slot] = rec.detections;
+                overlay.detections_valid =
+                    overlay.detections_valid || rec.detections.count > 0;
+                overlay.detection_mono_ns = std::max(
+                    overlay.detection_mono_ns,
+                    rec.completed_mono_ns);
+                has_valid_detection = true;
+                return true;
+            };
+            fetched_from_result_store =
+                fetch_latest(InferenceModelId::Coco,
+                             InferenceTaskClass::Person,
+                             0);
+            fetched_from_result_store =
+                fetch_latest(InferenceModelId::Ppe,
+                             InferenceTaskClass::Ppe,
+                             2) ||
+                fetched_from_result_store;
+        }
+
+        if (!fetched_from_result_store) {
             std::lock_guard<std::mutex> lock(detection_mutex_);
-            if (detection_cache_valid_) {
-                for (size_t i = 0; i < cached_detections_.size(); ++i) {
-                    const int64_t detected_at = cached_detection_mono_ns_[i]; // 检测时间戳
+            // detection_cache_.update fallback query
+            if (detection_cache_.valid()) {
+                const auto& cached = detection_cache_.detections();
+                const auto& detected_at_by_slot =
+                    detection_cache_.timestamps();
+                for (size_t i = 0; i < cached.size(); ++i) {
+                    const int64_t detected_at = detected_at_by_slot[i]; // 检测时间戳
                     // 仅使用足够新鲜的检测结果（在复用窗口内）
                     const bool fresh = detected_at > 0 && capture_mono_ns >= detected_at &&
                         capture_mono_ns - detected_at <= kMaxReuseDetectionMs * 1000000LL;
                     if (!fresh) continue; // 太旧的结果跳过
-                    overlay.detections[i] = cached_detections_[i]; // 复制检测结果
+                    overlay.detections[i] = cached[i]; // 复制检测结果
                     overlay.detections_valid = overlay.detections_valid ||
-                                               cached_detections_[i].count > 0; // 更新有效标志
+                                               cached[i].count > 0; // 更新有效标志
                     overlay.detection_mono_ns = std::max(
                         overlay.detection_mono_ns, detected_at); // 取最新的检测时间
                 }
             }
+        }
+
+        // ---- 通知推理统计（用于六路验证和数据库记录） ----
+        if (inference_callback_) {
+            data_lifecycle::InferenceStats stats;
+            stats.stream_id = static_cast<int>(stream_id_);
+            stats.infer_executed = has_valid_detection || overlay.detections_valid;
+            stats.infer_skipped = !stats.infer_executed;
+            stats.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                timestamp.time_since_epoch()).count();
+            stats.capture_mono_ns = capture_mono_ns;
+
+            // 统计检测结果
+            for (size_t i = 0; i < overlay.detections.size(); ++i) {
+                if (overlay.detections[i].count > 0) {
+                    for (size_t j = 0; j < static_cast<size_t>(overlay.detections[i].count); ++j) {
+                        const int class_id = overlay.detections[i].results[j].class_id;
+                        if (class_id == 0) stats.person_count++;
+                        else if (class_id >= 1 && class_id <= 15) stats.ppe_count++;  // PPE classes
+                        else if (class_id == 16) stats.cat_count++;
+                        else if (class_id == 17) stats.dog_count++;
+                    }
+                }
+            }
+            inference_callback_(stats);
         }
 
         // ---- 回调：将处理后的帧传给 FrameHub ----
@@ -450,91 +662,6 @@ void VisibleRtspPipeline::processingLoop() {
     }
 }
 
-/**
- * @brief 推理循环（运行在 inference_thread_ 中）
- *
- * 独立的推理线程，通过条件变量与处理线程通信。
- * 主要流程：
- * 1. 等待 processingLoop 设置 pending_inference_
- * 2. 调用 inference_service_->inferFromFd() 执行 FD 直连推理（零拷贝）
- * 3. 稳定化检测结果（detection_stabilizer）
- * 4. 将结果写入 detection_cache_ 供处理循环复用
- * 5. 调用 inference_callback_ 上报推理统计
- */
-void VisibleRtspPipeline::inferenceLoop() {
-    // 设置线程运行时属性
-    utils::applyThreadRuntime("rtsp_inference", "rtsp-infer");
-    while (running_.load()) {
-        // ---- 等待推理任务 ----
-        InferenceTask task;
-        {
-            std::unique_lock<std::mutex> lock(inference_mutex_);
-            // 等待条件变量：有新任务或停止标志
-            inference_cv_.wait_for(lock, std::chrono::milliseconds(200), [this] {
-                return !running_.load() || inference_pending_;
-            });
-            if (!running_.load() && !inference_pending_) break; // 停止且无待处理任务，退出
-            if (!inference_pending_) continue;                   // 虚假唤醒，继续等待
-            // 取出任务（移动语义，避免拷贝）
-            task = std::move(pending_inference_);
-            pending_inference_ = {};
-            inference_pending_ = false; // 清除待处理标志
-        }
 
-        // ---- 执行推理 ----
-        const auto started = std::chrono::steady_clock::now();
-        InferenceResult result;
-        if (inference_service_ && task.desc.valid()) {
-            // FD 直连推理：传入 DMA-BUF 文件描述符，零拷贝
-            InferenceFrameDesc desc;
-            desc.dma_fd = task.desc.dma_fd;
-            desc.width = task.desc.width;
-            desc.height = task.desc.height;
-            desc.width_stride = task.desc.width_stride;
-            desc.height_stride = task.desc.height_stride;
-            desc.buffer_size = task.desc.buffer_size;
-            desc.pixel_format = task.desc.format == MPP_FMT_YUV422SP
-                ? RgaPixelFormat::NV16 : RgaPixelFormat::NV12;
-            desc.scheduler_slot = 0;
-            desc.frame_hold = std::move(task.desc.frame_hold);
-            result = inference_service_->inferFromFd(std::move(desc));
-        }
-        // 记录推理耗时（微秒）
-        metrics_.last_inference_us.store(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - started).count());
-        if (!result.success) continue; // 推理失败，跳过
-
-        // ---- 稳定化检测结果并写入缓存 ----
-        std::array<detect_result_group_t, kMaxInferenceModels> detections{};
-        {
-            std::lock_guard<std::mutex> lock(detection_mutex_);
-            for (size_t i = 0; i < cached_detections_.size(); ++i) {
-                if (result.updated_mask & (1u << i)) { // 该模型有更新
-                    // 稳定化检测结果（去抖、滤波）
-                    stabilizeDetections(cached_detections_[i], result.detections[i]);
-                    cached_detections_[i] = result.detections[i];         // 更新缓存
-                    cached_detection_mono_ns_[i] = task.capture_mono_ns;  // 记录检测时间
-                }
-            }
-            detections = cached_detections_; // 拷贝到本地（用于回调）
-            detection_cache_valid_ = true;   // 标记缓存有效
-        }
-        inference_rate_.tick(); // 推理帧率计数
-
-        // ---- 调用推理回调 ----
-        if (inference_callback_) {
-            data_lifecycle::InferenceStats stats;
-            stats.stream_id = stream_id_;                       // 流 ID
-            stats.person_count = detections[0].count;           // 人数（模型 0）
-            stats.ppe_count = detections[2].count;              // PPE 数量（模型 2）
-            stats.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                task.timestamp.time_since_epoch()).count();     // 时间戳（毫秒）
-            stats.capture_mono_ns = task.capture_mono_ns;       // 采集时间（纳秒）
-            stats.infer_executed = true;                        // 推理已执行
-            inference_callback_(stats); // 上报统计
-        }
-    }
-}
 
 } // namespace pipeline

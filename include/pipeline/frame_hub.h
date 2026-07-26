@@ -6,15 +6,14 @@
 #include <chrono>               // std::chrono 时间相关工具
 #include <condition_variable>   // std::condition_variable 条件变量，线程间通知
 #include <cstdint>              // int64_t, uint64_t 等定宽整数类型
-#include <deque>                // std::deque 双端队列容器
 #include <memory>               // std::shared_ptr 共享指针
 #include <mutex>                // std::mutex 互斥锁
-#include <vector>               // std::vector 动态数组容器
 
 // 项目内部头文件
 #include <opencv2/core/mat.hpp>               // OpenCV 图像矩阵 cv::Mat
 #include "data_processing/postprocess.h"       // 后处理数据结构 detect_result_group_t
 #include "pipeline/inference_service.h"        // 推理服务依赖 (kMaxInferenceModels)
+#include "utils/fixed_ring_buffer.hpp"         // 初始化期固定容量同步历史
 
 namespace pipeline {  // 管线命名空间
 
@@ -25,11 +24,32 @@ namespace pipeline {  // 管线命名空间
  * 标识每帧数据来自哪个摄像头/输入源，
  * 对应 FrameHub 内部 slots_ 数组的下标索引。
  */
+inline constexpr size_t kExternalRtspSourceCount = 5;
+inline constexpr size_t kMosaicSourceCount = 6;
+inline constexpr size_t kMaxFrameSyncQueueDepth = 16;
+
 enum class FrameSource {
-    ExternalRtsp = 0,  // 外部 RTSP 输入源 (A路)
-    Imx415 = 1,        // IMX415 内置摄像头 (B路)
-    Count = 2          // 帧源总数，用于定义数组长度
+    ExternalRtsp1 = 0, // Windows MediaMTX /camera1
+    ExternalRtsp2 = 1, // Windows MediaMTX /camera2
+    ExternalRtsp3 = 2, // Windows MediaMTX /camera3
+    ExternalRtsp4 = 3, // Windows MediaMTX /camera4
+    ExternalRtsp5 = 4, // Windows MediaMTX /camera5
+    Imx415 = 5,        // 板载 IMX415
+    Count = 6
 };
+
+constexpr FrameSource externalRtspFrameSource(size_t index) {
+    return static_cast<FrameSource>(index);
+}
+
+inline constexpr std::array<FrameSource, kMosaicSourceCount> kMosaicFrameSources{{
+    FrameSource::ExternalRtsp1,
+    FrameSource::ExternalRtsp2,
+    FrameSource::ExternalRtsp3,
+    FrameSource::ExternalRtsp4,
+    FrameSource::ExternalRtsp5,
+    FrameSource::Imx415,
+}};
 
 enum class DmaPixelFormat : uint8_t {
     NV12 = 0,
@@ -94,6 +114,96 @@ public:
         int64_t detection_mono_ns = 0;    // 检测结果对应的 monotonic 时间戳（纳秒）
         uint64_t frames_captured = 0;     // 累计采集帧数
         uint64_t frames_dropped = 0;      // 累计丢弃帧数
+
+        // LAT-001 ~ LAT-005 微秒/纳秒级延迟打点时间戳
+        int64_t t0_capture_mono_ns = 0;          // LAT-001: T0 传感器曝光 / 源端采集时间（单调时钟纳秒）
+        int64_t t1_source_enc_mono_ns = 0;       // LAT-002: T1 源端 H.264 编码输出时间（单调时钟纳秒）
+        int64_t t2_mpp_dec_mono_ns = 0;          // LAT-003: T2 RK3568 MPP 解码输出时间（单调时钟纳秒）
+        int64_t t3_framehub_select_mono_ns = 0;  // LAT-004: T3 FrameHub 选帧合成时间（单调时钟纳秒）
+        int64_t t4_mpp_enc_mono_ns = 0;          // LAT-005: T4 MPP 编码输出时间（单调时钟纳秒）
+    };
+
+    /**
+     * @struct StageBreakdownUs
+     * @brief 微秒级阶段延迟拆解结果（无动态内存分配）
+     */
+    struct StageBreakdownUs {
+        int64_t source_enc_us = 0;         // T1 - T0: 源端编码耗时 (us)
+        int64_t net_dec_us = 0;            // T2 - T1 (或 T2 - T0): 网络及解码耗时 (us)
+        int64_t dec_to_select_us = 0;      // T3 - T2: 解码到选帧耗时 (us)
+        int64_t capture_to_select_us = 0;  // T3 - T0: 采集到选帧耗时 (us)
+        int64_t select_to_render_us = 0;   // T4 - T3: 选帧到渲染/编码耗时 (us)
+        int64_t total_pipeline_us = 0;     // T4 - T0: 全管线总耗时 (us)
+        bool valid = false;
+    };
+
+    /**
+     * @brief 根据 FrameOverlay 中的 T0~T4 打点计算各阶段微秒延迟
+     */
+    static StageBreakdownUs calculateStageBreakdownUs(const FrameOverlay& overlay);
+
+    /**
+     * @struct LatencyMetricStats
+     * @brief 单项延迟统计指标（零动态内存分配）
+     */
+    struct LatencyMetricStats {
+        uint64_t count = 0;
+        int64_t last_us = 0;
+        int64_t min_us = 0;
+        int64_t max_us = 0;
+        int64_t sum_us = 0;
+        double avg_us = 0.0;
+
+        void update(int64_t sample_us) {
+            if (sample_us < 0) return;
+            if (count == 0 || sample_us < min_us) min_us = sample_us;
+            if (count == 0 || sample_us > max_us) max_us = sample_us;
+            last_us = sample_us;
+            sum_us += sample_us;
+            count++;
+            avg_us = static_cast<double>(sum_us) / count;
+        }
+
+        void reset() {
+            count = 0;
+            last_us = 0;
+            min_us = 0;
+            max_us = 0;
+            sum_us = 0;
+            avg_us = 0.0;
+        }
+    };
+
+    /**
+     * @struct AggregateLatencyMetrics
+     * @brief 多阶段聚合延迟统计指标（零动态内存分配）
+     */
+    struct AggregateLatencyMetrics {
+        LatencyMetricStats source_enc;         // T1 - T0
+        LatencyMetricStats net_dec;            // T2 - T1 (或 T2 - T0)
+        LatencyMetricStats dec_to_select;      // T3 - T2
+        LatencyMetricStats capture_to_select;  // T3 - T0
+        LatencyMetricStats select_to_render;   // T4 - T3
+        LatencyMetricStats total_pipeline;     // T4 - T0
+
+        void updateFromBreakdown(const StageBreakdownUs& b) {
+            if (!b.valid) return;
+            if (b.source_enc_us > 0) source_enc.update(b.source_enc_us);
+            if (b.net_dec_us > 0) net_dec.update(b.net_dec_us);
+            if (b.dec_to_select_us > 0) dec_to_select.update(b.dec_to_select_us);
+            if (b.capture_to_select_us > 0) capture_to_select.update(b.capture_to_select_us);
+            if (b.select_to_render_us > 0) select_to_render.update(b.select_to_render_us);
+            if (b.total_pipeline_us > 0) total_pipeline.update(b.total_pipeline_us);
+        }
+
+        void reset() {
+            source_enc.reset();
+            net_dec.reset();
+            dec_to_select.reset();
+            capture_to_select.reset();
+            select_to_render.reset();
+            total_pipeline.reset();
+        }
     };
 
     /**
@@ -129,8 +239,10 @@ public:
         uint64_t                        seq = 0;       // 帧序号（单调递增），消费者通过序号判断是否有新帧
         FrameOverlay                    overlay;       // 帧覆盖层元数据
         bool                            has_frame = false;  // 是否有有效帧数据
-        std::deque<FrameSnapshot>       sync_queue;    // 同步用帧历史队列，保留最近 N 帧用于时间对齐
+        utils::FixedRingBuffer<FrameSnapshot, kMaxFrameSyncQueueDepth>
+                                           sync_queue; // 初始化期固定同步历史
         uint64_t                        sync_overflow_drops = 0;  // 同步队列溢出丢弃计数
+        AggregateLatencyMetrics         latency_metrics;          // 本槽位聚合延迟统计指标（无动态内存分配）
     };
 
     /**
@@ -200,8 +312,10 @@ public:
      * 在单次加锁范围内读取所有指定帧源的最新帧，
      * 保证获得的多路数据来自同一时刻附近。
      */
-    void snapshot(const std::vector<FrameSource>& sources,
-                  std::vector<FrameSnapshot>& out) const;
+    using SourceArray = std::array<FrameSource, kMosaicSourceCount>;
+    using SnapshotArray = std::array<FrameSnapshot, kMosaicSourceCount>;
+
+    void snapshot(const SourceArray& sources, SnapshotArray& out) const;
 
     /**
      * @struct SyncResult
@@ -231,11 +345,58 @@ public:
     bool takeSynchronized(FrameSource first, FrameSource second,
                           int64_t threshold_ns, SyncResult& out);
 
+    struct SyncGroupResult {
+        SnapshotArray frames{};
+        std::array<uint64_t, kMosaicSourceCount> dropped{};
+        size_t source_count = 0;
+        int64_t span_ns = 0;
+    };
+
+    /**
+     * @brief 从多路同步队列取得同一时间窗内的一组帧
+     *
+     * 所有源都存在有效时间戳且组内最大/最小时间差不超过 threshold_ns
+     * 时返回成功。离线源不会阻塞调用线程：当前没有完整同步组时立即返回 false，
+     * 调用方可退化为 snapshot() 并为离线源绘制占位。
+     */
+    bool takeSynchronizedGroup(const SourceArray& sources,
+                               int64_t threshold_ns, SyncGroupResult& out);
+
     /// 设置同步队列深度（最少为 2）
-    void setSyncQueueDepth(size_t depth) { sync_queue_depth_ = depth > 1 ? depth : 2; }
+    void setSyncQueueDepth(size_t depth);
 
     /// 获取指定帧源当前帧序号（用于消费者判断是否有新帧）
     uint64_t seq(FrameSource source) const;
+
+    /**
+     * @brief 获取指定帧源的聚合延迟指标（零动态内存分配）
+     */
+    bool getLatencyMetrics(FrameSource source, AggregateLatencyMetrics& out) const;
+
+    /**
+     * @brief 获取全路汇总的聚合延迟指标（零动态内存分配）
+     */
+    AggregateLatencyMetrics getOverallLatencyMetrics() const;
+
+    /**
+     * @brief 记录指定源的延迟采样（从 FrameOverlay 提取 T0~T4）
+     */
+    void recordLatencySample(FrameSource source, const FrameOverlay& overlay);
+
+    /**
+     * @brief 记录指定源的延迟采样（按时间戳纳秒直接传入）
+     */
+    void recordLatencySample(FrameSource source, int64_t t0_ns, int64_t t2_ns, int64_t t3_ns, int64_t t4_ns, int64_t t1_ns = 0);
+
+    /**
+     * @brief 重置指定源的延迟统计指标
+     */
+    void resetLatencyMetrics(FrameSource source);
+
+    /**
+     * @brief 重置所有源的延迟统计指标
+     */
+    void resetAllLatencyMetrics();
 
 private:
     std::array<Slot, static_cast<size_t>(FrameSource::Count)> slots_{};  // 帧源槽位数组，每个帧源一个 Slot

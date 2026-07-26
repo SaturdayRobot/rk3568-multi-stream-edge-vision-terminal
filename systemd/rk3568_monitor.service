@@ -1,0 +1,28 @@
+# systemd service unit: RK3568 local Qt monitor panel
+# 安装路径: /etc/systemd/system/rk3568_monitor.service
+
+[Unit]
+Description=RK3568 local Qt resource and inference monitor
+After=rk_video_ai.service
+PartOf=rk_video_ai.service
+RequiresMountsFor=/userdata
+ConditionPathExists=/userdata/rk3568_inspection_terminal/bin/rk3568_monitor
+ConditionPathExists=/dev/fb0
+
+[Service]
+Type=simple
+WorkingDirectory=/userdata/rk3568_inspection_terminal
+Environment=QT_QPA_PLATFORM=linuxfb:fb=/dev/fb0
+Environment=QT_QPA_FONTDIR=/usr/share/fonts
+Environment=QT_LOGGING_RULES=qt.qpa.input=false
+EnvironmentFile=-/etc/default/rk3568-monitor
+ExecStart=/userdata/rk3568_inspection_terminal/bin/rk3568_monitor --metrics /tmp/rk3568_app_metrics.json
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

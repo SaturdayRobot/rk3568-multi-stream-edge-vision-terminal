@@ -1,0 +1,27 @@
+[Unit]
+Description=RK3568 OTA Cloud Server
+After=network.target mosquitto.service
+Wants=mosquitto.service
+
+[Service]
+Type=notify
+User=saturday
+Group=saturday
+WorkingDirectory=/home/saturday/RK3568_workspace/cloud_server
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+ExecStartPre=/bin/sleep 2
+ExecStart=/usr/bin/gunicorn \
+    --config config/gunicorn.conf.py \
+    --chdir /home/saturday/RK3568_workspace/cloud_server \
+    server:app
+ExecReload=/bin/kill -s HUP $MAINPID
+KillMode=mixed
+TimeoutStopSec=30
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5s
+StandardOutput=append:logs/gunicorn.log
+StandardError=append:logs/gunicorn_error.log
+
+[Install]
+WantedBy=multi-user.target

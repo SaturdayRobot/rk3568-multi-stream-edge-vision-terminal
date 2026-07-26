@@ -89,7 +89,7 @@ TileGeometry tileGeometry(const cv::Mat& frame, const cv::Rect& tile,
 
 // 断流后 FrameHub 会保留最后一帧以等待快速重连。合流端只允许短暂复用，
 // 超时后把该源视为离线，避免冻结画面持续拉高端到端延迟指标。
-void invalidateStaleSnapshots(std::vector<FrameHub::FrameSnapshot>& snapshots,
+void invalidateStaleSnapshots(FrameHub::SnapshotArray& snapshots,
                               int stale_ms) {
     const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -101,6 +101,39 @@ void invalidateStaleSnapshots(std::vector<FrameHub::FrameSnapshot>& snapshots,
         item.timestamp = {};
         item.capture_mono_ns = 0;
     }
+}
+
+void markFrameHubSelectionTime(FrameHub::SnapshotArray& snapshots) {
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    for (auto& item : snapshots) {
+        if (!item.frame && !item.dma.valid()) continue;
+        if (item.overlay.t0_capture_mono_ns <= 0 && item.capture_mono_ns > 0) {
+            item.overlay.t0_capture_mono_ns = item.capture_mono_ns;
+        }
+        if (item.overlay.t3_framehub_select_mono_ns <= 0) {
+            item.overlay.t3_framehub_select_mono_ns = now_ns;
+        }
+    }
+}
+
+cv::Rect mosaicTile(int index, int canvas_width, int canvas_height) {
+    constexpr int rows = 2;
+    constexpr int cols = 3;
+    const int row = index / cols;
+    const int col = index % cols;
+    const int x0 = col * canvas_width / cols;
+    const int x1 = (col + 1) * canvas_width / cols;
+    const int y0 = row * canvas_height / rows;
+    const int y1 = (row + 1) * canvas_height / rows;
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+std::string mosaicSourceLabel(size_t index, bool offline) {
+    const std::string name = index < kExternalRtspSourceCount
+        ? "CAMERA " + std::to_string(index + 1)
+        : "IMX415";
+    return offline ? name + " OFFLINE" : name;
 }
 
 cv::Rect logicalToRawRect(const cv::Rect& logical, int raw_width, int raw_height,
@@ -173,6 +206,87 @@ double readPercentAfter(const char* path, const std::string& marker) {
     return 0.0; // 未找到任何数值
 }
 
+std::array<char, OBJ_NAME_MAX_SIZE> normalizedDetectionName(const char* raw_name) {
+    std::array<char, OBJ_NAME_MAX_SIZE> normalized{};
+    if (!raw_name) return normalized;
+
+    size_t out = 0;
+    for (size_t i = 0; i < OBJ_NAME_MAX_SIZE && raw_name[i] != '\0'; ++i) {
+        const auto ch = static_cast<unsigned char>(raw_name[i]);
+        if (std::isspace(ch)) continue;
+        if (out + 1 >= normalized.size()) break;
+        normalized[out++] = static_cast<char>(std::tolower(ch));
+    }
+    normalized[out] = '\0';
+    return normalized;
+}
+
+bool normalizedEquals(const std::array<char, OBJ_NAME_MAX_SIZE>& value,
+                      const char* expected) {
+    return std::strncmp(value.data(), expected, value.size()) == 0;
+}
+
+bool isIgnoredDetectionName(const char* raw_name) {
+    return detection_label_is_ignored(raw_name);
+}
+
+bool isDrawableDetection(size_t group_index, const detect_result_t& item) {
+    if (isIgnoredDetectionName(item.name)) return false;
+    if (!std::isfinite(item.prop) || item.prop <= 0.0F) return false;
+    if (item.box.right <= item.box.left || item.box.bottom <= item.box.top) return false;
+
+    const auto normalized = normalizedDetectionName(item.name);
+    if (group_index == static_cast<size_t>(InferenceModelId::Coco)) {
+        return item.class_id == 0 && normalizedEquals(normalized, "person");
+    }
+    if (group_index == static_cast<size_t>(InferenceModelId::Ppe)) {
+        return (item.class_id == 10 && normalizedEquals(normalized, "helmet")) ||
+               (item.class_id == 15 && normalizedEquals(normalized, "safety-suit"));
+    }
+
+    // Fire/Spare/Specific are not enabled in the current six-stream fixed-task
+    // output. Keep them off the production OSD until each task has its own
+    // reviewed label policy, preventing placeholder classes from leaking.
+    return false;
+}
+
+float detectionArea(const BOX_RECT& box) {
+    const int width = std::max(0, box.right - box.left);
+    const int height = std::max(0, box.bottom - box.top);
+    return static_cast<float>(width) * static_cast<float>(height);
+}
+
+float detectionIntersectionArea(const BOX_RECT& a, const BOX_RECT& b) {
+    const int left = std::max(a.left, b.left);
+    const int top = std::max(a.top, b.top);
+    const int right = std::min(a.right, b.right);
+    const int bottom = std::min(a.bottom, b.bottom);
+    if (right <= left || bottom <= top) return 0.0F;
+    return static_cast<float>(right - left) * static_cast<float>(bottom - top);
+}
+
+bool sameDetectionIdentity(const detect_result_t& a, const detect_result_t& b) {
+    return a.class_id == b.class_id ||
+           std::strncmp(a.name, b.name, OBJ_NAME_MAX_SIZE) == 0;
+}
+
+bool isDuplicateOverlayDetection(const detect_result_t& candidate,
+                                 const detect_result_t& accepted) {
+    const float overlap = detectionIou(candidate.box, accepted.box);
+    if (!sameDetectionIdentity(candidate, accepted)) {
+        return overlap >= 0.90F;
+    }
+
+    const float candidate_area = detectionArea(candidate.box);
+    const float accepted_area = detectionArea(accepted.box);
+    const float smaller_area = std::min(candidate_area, accepted_area);
+    const float contained =
+        smaller_area > 0.0F
+            ? detectionIntersectionArea(candidate.box, accepted.box) / smaller_area
+            : 0.0F;
+    return overlap >= 0.35F || contained >= 0.78F;
+}
+
 // ============================================================================
 // drawTileOverlay: 在画布上绘制单个 tile 的检测框叠加层
 // 包括检测框、角标装饰、类别标签等可视化元素
@@ -186,6 +300,11 @@ void drawTileOverlay(cv::Mat& canvas, const FrameHub::FrameOverlay& overlay,
                      const cv::Rect& content, const cv::Rect& tile,
                      const cv::Rect& source_roi) {
     if (content.width <= 0 || content.height <= 0) return; // 无效区域，跳过
+    // 直达编码路径只在 NV12 的 Y 平面上画 OSD。对单通道画布使用整数线型并
+    // 省略装饰角标；LINE_AA 会为每个像素做覆盖率混合，在 1080p 六画面上
+    // 会把编码线程从 30fps 拖到约 20fps。
+    const bool fast_luma = canvas.channels() == 1;
+    const int line_type = fast_luma ? cv::LINE_8 : cv::LINE_AA;
 
     // 计算源 ROI → 内容区域的坐标缩放比例（用于将检测框从源坐标系映射到画布坐标系）
     const double sx = static_cast<double>(content.width) /
@@ -213,44 +332,55 @@ void drawTileOverlay(cv::Mat& canvas, const FrameHub::FrameOverlay& overlay,
             const detect_result_t* item = nullptr; // 检测项指针
             size_t group_index = 0;                 // 所属模型组索引
         };
-        std::vector<Candidate> candidates;
+        constexpr size_t kMaxOverlayCandidates =
+            kMaxInferenceModels * OBJ_NUMB_MAX_SIZE;
+        std::array<Candidate, kMaxOverlayCandidates> candidates{};
+        size_t candidate_count = 0;
         for (size_t group_index = 0; group_index < overlay.detections.size(); ++group_index) {
             const auto& group = overlay.detections[group_index];   // 获取该模型组的检测结果
-            for (int i = 0; i < group.count; ++i) {
-                candidates.push_back(Candidate{&group.results[i], group_index}); // 收集每个检测框
+            const int result_count = std::clamp(group.count, 0, OBJ_NUMB_MAX_SIZE);
+            for (int i = 0; i < result_count; ++i) {
+                if (!isDrawableDetection(group_index, group.results[i])) continue;
+                if (candidate_count >= candidates.size()) break;
+                candidates[candidate_count++] =
+                    Candidate{&group.results[i], group_index};
             }
         }
 
         // 按置信度从高到低排序（用于后续去重：高置信度保留）
-        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-            return a.item->prop > b.item->prop;
-        });
+        std::sort(
+            candidates.begin(), candidates.begin() + candidate_count,
+            [](const Candidate& a, const Candidate& b) {
+                return a.item->prop > b.item->prop;
+            });
 
         // ---- 跨模型去重（NMS 变体） ----
         // 各模型轮转推理后会同时缓存结果。这里做一次跨模型去重：同名目标重叠
-        // 55% 即保留置信度最高者；异名框只有几乎完全重合时才压制，避免误删
+        // 35% 即保留置信度最高者；异名框只有几乎完全重合时才压制，避免误删
         // person/helmet 等合理的嵌套目标。
-        std::vector<Candidate> kept; // 保留的候选
-        for (const Candidate& candidate : candidates) {
+        std::array<Candidate, kMaxOverlayCandidates> kept{};
+        size_t kept_count = 0;
+        for (size_t candidate_index = 0;
+             candidate_index < candidate_count; ++candidate_index) {
+            const Candidate& candidate = candidates[candidate_index];
             bool duplicate = false;
-            for (const Candidate& accepted : kept) {
-                // 计算两个框的 IoU（交并比）
-                const float overlap = detectionIou(candidate.item->box, accepted.item->box);
-                // 判断是否为同类名目标
-                const bool same_name = std::strncmp(candidate.item->name, accepted.item->name,
-                                                    OBJ_NAME_MAX_SIZE) == 0;
-                // 同名目标重叠 ≥55% 或异名目标重叠 ≥90% 视为重复
-                if ((same_name && overlap >= 0.55F) || (!same_name && overlap >= 0.90F)) {
+            for (size_t kept_index = 0; kept_index < kept_count; ++kept_index) {
+                const Candidate& accepted = kept[kept_index];
+                if (isDuplicateOverlayDetection(*candidate.item, *accepted.item)) {
                     duplicate = true;
                     break;
                 }
             }
-            if (!duplicate) kept.push_back(candidate); // 非重复，保留
+            if (!duplicate) kept[kept_count++] = candidate;
         }
 
         // ---- 绘制每个保留的检测框 ----
-        for (const Candidate& candidate : kept) {
+        std::array<cv::Rect, kMaxOverlayCandidates> used_labels{};
+        size_t used_label_count = 0;
+        for (size_t kept_index = 0; kept_index < kept_count; ++kept_index) {
+            const Candidate& candidate = kept[kept_index];
                 const auto& item = *candidate.item;
+                if (!isDrawableDetection(candidate.group_index, item)) continue;
 
                 // 将检测框坐标从源坐标系映射到画布坐标系
                 int left = content.x + static_cast<int>(
@@ -274,24 +404,22 @@ void drawTileOverlay(cv::Mat& canvas, const FrameHub::FrameOverlay& overlay,
 
                 // 1）绘制主检测框（矩形）
                 cv::rectangle(canvas, {left, top}, {right, bottom}, color,
-                              box_thickness, cv::LINE_AA);
+                              box_thickness, line_type);
 
                 // 2）绘制四个角的装饰线（L 形角标，增强视觉辨识度）
-                const int corner = std::clamp(std::min(right - left, bottom - top) / 7, 10, 24); // 角线长度
-                const int accent = std::min(4, box_thickness + 1); // 角线粗细（比主框略粗）
-
-                // 左上角
-                cv::line(canvas, {left, top}, {left + corner, top}, color, accent, cv::LINE_AA);
-                cv::line(canvas, {left, top}, {left, top + corner}, color, accent, cv::LINE_AA);
-                // 右上角
-                cv::line(canvas, {right, top}, {right - corner, top}, color, accent, cv::LINE_AA);
-                cv::line(canvas, {right, top}, {right, top + corner}, color, accent, cv::LINE_AA);
-                // 左下角
-                cv::line(canvas, {left, bottom}, {left + corner, bottom}, color, accent, cv::LINE_AA);
-                cv::line(canvas, {left, bottom}, {left, bottom - corner}, color, accent, cv::LINE_AA);
-                // 右下角
-                cv::line(canvas, {right, bottom}, {right - corner, bottom}, color, accent, cv::LINE_AA);
-                cv::line(canvas, {right, bottom}, {right, bottom - corner}, color, accent, cv::LINE_AA);
+                if (!fast_luma) {
+                    const int corner = std::clamp(
+                        std::min(right - left, bottom - top) / 7, 10, 24);
+                    const int accent = std::min(4, box_thickness + 1);
+                    cv::line(canvas, {left, top}, {left + corner, top}, color, accent, line_type);
+                    cv::line(canvas, {left, top}, {left, top + corner}, color, accent, line_type);
+                    cv::line(canvas, {right, top}, {right - corner, top}, color, accent, line_type);
+                    cv::line(canvas, {right, top}, {right, top + corner}, color, accent, line_type);
+                    cv::line(canvas, {left, bottom}, {left + corner, bottom}, color, accent, line_type);
+                    cv::line(canvas, {left, bottom}, {left, bottom - corner}, color, accent, line_type);
+                    cv::line(canvas, {right, bottom}, {right - corner, bottom}, color, accent, line_type);
+                    cv::line(canvas, {right, bottom}, {right, bottom - corner}, color, accent, line_type);
+                }
 
                 // 3）绘制标签（类别名 + 置信度百分比）
                 char label[64];
@@ -308,23 +436,39 @@ void drawTileOverlay(cv::Mat& canvas, const FrameHub::FrameOverlay& overlay,
                     tile.y + tile.height - text.height - baseline - 8);
 
                 // 标签背景区域
-                const cv::Rect background(label_x, label_top,
+                cv::Rect background(label_x, label_top,
                     std::min(text.width + 8, tile.x + tile.width - label_x),
                     text.height + baseline + 8);
+                for (int attempt = 0; attempt < 6; ++attempt) {
+                    bool overlaps = false;
+                    for (size_t label_index = 0; label_index < used_label_count; ++label_index) {
+                        if ((background & used_labels[label_index]).area() > 0) {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if (!overlaps) break;
+                    background.y = std::min(
+                        tile.y + tile.height - background.height,
+                        background.y + background.height + 2);
+                }
 
                 // 仅在标签完全在 tile 内时绘制（避免文字被截断）
                 if (background.width > 0 && background.height > 0 &&
                     background.y >= tile.y && background.y + background.height <= tile.y + tile.height) {
                     // 背景底色：深色半透明
-                    cv::rectangle(canvas, background, {22, 25, 29}, cv::FILLED, cv::LINE_AA);
+                    cv::rectangle(canvas, background, {22, 25, 29}, cv::FILLED, line_type);
                     // 左侧色条：模型对应颜色（增强视觉关联）
                     cv::rectangle(canvas, {background.x, background.y, 3, background.height},
-                                  color, cv::FILLED, cv::LINE_AA);
+                                  color, cv::FILLED, line_type);
                     // 标签文字：白色
                     cv::putText(canvas, label,
-                        {label_x + 4, label_top + text.height + 2},
+                        {background.x + 4, background.y + text.height + 2},
                         cv::FONT_HERSHEY_SIMPLEX, font_scale, {255, 255, 255},
-                        text_thickness, cv::LINE_AA);
+                        text_thickness, line_type);
+                    if (used_label_count < used_labels.size()) {
+                        used_labels[used_label_count++] = background;
+                    }
                 }
         }
     }
@@ -333,6 +477,46 @@ void drawTileOverlay(cv::Mat& canvas, const FrameHub::FrameOverlay& overlay,
 
 }  // namespace
 
+void MosaicLumaOverlayPlan::draw(cv::Mat& luma) const {
+    for (int col = 1; col < 3; ++col) {
+        const int x = col * luma.cols / 3;
+        cv::line(luma, {x, 0}, {x, luma.rows},
+                 cv::Scalar(88), 1, cv::LINE_8);
+    }
+    cv::line(luma, {0, luma.rows / 2}, {luma.cols, luma.rows / 2},
+             cv::Scalar(88), 1, cv::LINE_8);
+    for (size_t i = 0; i < item_count; ++i) {
+        const auto& item = items[i];
+        drawTileOverlay(luma, item.overlay, item.content, item.tile, item.source);
+    }
+    for (size_t i = 0; i < label_count; ++i) {
+        const auto& item = labels[i];
+        const cv::Rect& tile = item.tile;
+        int baseline = 0;
+        const double scale = std::clamp(tile.width / 1800.0, 0.45, 0.7);
+        const cv::Size size = cv::getTextSize(
+            item.text.data(), cv::FONT_HERSHEY_SIMPLEX, scale, 1, &baseline);
+        const cv::Point origin = item.offline
+            ? cv::Point(tile.x + std::max(8, (tile.width - size.width) / 2),
+                        tile.y + tile.height / 2)
+            : cv::Point(tile.x + 10, tile.y + tile.height - 12);
+        cv::putText(luma, item.text.data(), origin,
+            cv::FONT_HERSHEY_SIMPLEX, scale,
+            cv::Scalar(item.offline ? 150 : 220), 1, cv::LINE_8);
+    }
+    const double font_scale = std::clamp(luma.cols / 3000.0, 0.46, 0.64);
+    int baseline = 0;
+    const cv::Size text_size = cv::getTextSize(
+        status.data(), cv::FONT_HERSHEY_SIMPLEX, font_scale, 1, &baseline);
+    const cv::Rect bar(0, 0, luma.cols, text_size.height + baseline + 14);
+    cv::rectangle(luma, bar, cv::Scalar(16), cv::FILLED, cv::LINE_8);
+    cv::line(luma, {0, bar.height - 1}, {luma.cols, bar.height - 1},
+             cv::Scalar(180), 1, cv::LINE_8);
+    cv::putText(luma, status.data(),
+        {(luma.cols - text_size.width) / 2, text_size.height + 4},
+        cv::FONT_HERSHEY_SIMPLEX, font_scale, cv::Scalar(235), 1, cv::LINE_8);
+}
+
 /**
  * @file mosaic_stream_pipeline.cpp
  * @brief 马赛克流处理管道实现
@@ -340,7 +524,7 @@ void drawTileOverlay(cv::Mat& canvas, const FrameHub::FrameOverlay& overlay,
  * 该文件实现了 MosaicStreamPipeline 类，负责将多路视频流合成为一个马赛克画面，
  * 并将合成后的视频流通过 RTSP 推送出去。核心流程包括：
  *
- * 1. 从 FrameHub 获取多路源帧（ExternalRtsp + Imx415）
+ * 1. 从 FrameHub 获取 5 路 ExternalRtsp + IMX415
  * 2. 通过 RGA 硬件加速进行 resize + blit 操作，将各路帧拼入画布
  * 3. 绘制检测框叠加层（包含跨模型去重、角标装饰、标签）
  * 4. 绘制全局遥测信息叠加层（FPS、延迟、CPU/NPU/RGA/DDR 使用率）
@@ -391,17 +575,16 @@ bool MosaicStreamPipeline::loadFromIni(const std::string& path, MosaicStreamConf
     out.enable = cfg.getBool("mosaic_stream", "enable", false);              // 是否启用马赛克流
     out.width = cfg.getInt("mosaic_stream", "width", 1280);                  // 输出画面宽度
     out.height = cfg.getInt("mosaic_stream", "height", 720);                 // 输出画面高度
-    out.fps = cfg.getInt("mosaic_stream", "fps", 15);                        // 输出帧率
+    out.fps = cfg.getInt("mosaic_stream", "fps", 30);                        // 输出帧率
     out.bitrate = cfg.getInt("mosaic_stream", "bitrate", 2000000);           // 编码码率（bps）
     out.enable_rtsp = cfg.getBool("mosaic_stream", "enable_rtsp", true);     // 是否启用 RTSP 推流
     // RTSP 推送地址，从 [stream_output] 节读取
     out.rtsp_url = cfg.getString("stream_output", "url", "rtsp://192.168.137.1:8554/result");
-    out.input_mode = cfg.getString("mosaic_stream", "input_mode", "side_by_side"); // 输入模式：side_by_side 或 vertical
+    out.input_mode = cfg.getString("mosaic_stream", "input_mode", "grid_2x3");
     out.preserve_aspect_ratio = cfg.getBool(                                 // 是否保持宽高比
         "mosaic_stream", "preserve_aspect_ratio", out.preserve_aspect_ratio);
     out.aspect_mode = cfg.getString("mosaic_stream", "aspect_mode", out.aspect_mode); // 宽高比处理模式：cover 或 fit
     out.draw_overlay = cfg.getBool("mosaic_stream", "draw_overlay", out.draw_overlay); // 是否绘制检测框叠加层
-    out.stream_queue_size = cfg.getInt("mosaic_stream", "stream_queue_size", out.stream_queue_size); // 流队列大小
     out.rtsp_packet_queue_size = cfg.getInt(                                 // RTSP 包队列大小
         "mosaic_stream", "rtsp_packet_queue_size", out.rtsp_packet_queue_size);
     out.stream_drop_oldest_when_full = cfg.getBool(                           // 队列满时是否丢弃最旧帧
@@ -417,9 +600,17 @@ bool MosaicStreamPipeline::loadFromIni(const std::string& path, MosaicStreamConf
     out.recorder.post_seconds = cfg.getInt("record", "post_seconds", out.recorder.post_seconds); // 后录秒数
     out.recorder.cache_seconds = cfg.getInt("record", "cache_seconds", out.recorder.cache_seconds); // 缓存秒数
     out.recorder.packet_queue_size = cfg.getInt("record", "packet_queue_size", out.recorder.packet_queue_size); // 包队列大小
+    out.recorder.pending_event_capacity = cfg.getInt(
+        "record", "pending_event_capacity", out.recorder.pending_event_capacity);
+    out.recorder.ring_packet_capacity = cfg.getInt(
+        "record", "ring_packet_capacity", out.recorder.ring_packet_capacity);
+    out.recorder.ring_max_mb = cfg.getInt(
+        "record", "ring_max_mb", out.recorder.ring_max_mb);
     out.recorder.confirm_window = cfg.getInt("record", "confirm_window", out.recorder.confirm_window); // 确认窗口大小
     out.recorder.confirm_min_positive = cfg.getInt(                           // 确认最少阳性数
         "record", "confirm_min_positive", out.recorder.confirm_min_positive);
+    out.recorder.max_clip_seconds = cfg.getInt(
+        "record", "max_clip_seconds", out.recorder.max_clip_seconds);
     out.recorder.output_dir = cfg.getString("record", "output_dir", out.recorder.output_dir); // 录像输出目录
     out.recorder.max_files = cfg.getInt("record", "max_files", out.recorder.max_files);       // 最大保留文件数
     out.recorder.max_storage_mb = cfg.getInt("record", "max_storage_mb", out.recorder.max_storage_mb); // 最大存储空间（MB）
@@ -437,9 +628,11 @@ bool MosaicStreamPipeline::loadFromIni(const std::string& path, MosaicStreamConf
         return static_cast<char>(std::tolower(c));
     });
 
-    // 仅支持 side_by_side（左右拼接）和 vertical（上下拼接）两种模式
-    if (out.input_mode != "side_by_side" && out.input_mode != "vertical") {
-        out.input_mode = "side_by_side"; // 非法模式回退到默认
+    // 当前产品拓扑固定为 5 路网络相机 + 1 路 IMX415 的 2x3 网格。
+    if (out.input_mode != "grid_2x3") {
+        std::cerr << "[MosaicPipeline] unsupported input_mode="
+                  << out.input_mode << ", using grid_2x3\n";
+        out.input_mode = "grid_2x3";
     }
 
     return true;
@@ -488,11 +681,23 @@ bool MosaicStreamPipeline::start() {
     media_config.enable_rtsp = config_.enable_rtsp;       // 是否推流
     media_config.rtsp_url = config_.rtsp_url;             // RTSP 地址
     media_config.frame_queue_size = config_.stream_queue_size; // 帧队列大小
+    media_config.consume_latest_only = config_.stream_consume_latest_only;
     media_config.rtsp_packet_queue_size = config_.rtsp_packet_queue_size; // RTSP 包队列
     media_config.recorder = config_.recorder;             // 录像配置
 
     // 步骤 6: 创建 EncodedMediaService 实例
     media_service_ = std::make_unique<EncodedMediaService>(std::move(media_config));
+    media_service_->setLatencySampleCallback(
+        [hub = hub_](const ComposedLatencySample& sample, int64_t t4_mpp_enc_mono_ns) {
+            if (!hub) return;
+            hub->recordLatencySample(
+                sample.source,
+                sample.t0_capture_mono_ns,
+                sample.t2_mpp_dec_mono_ns,
+                sample.t3_framehub_select_mono_ns,
+                t4_mpp_enc_mono_ns,
+                sample.t1_source_enc_mono_ns);
+        });
 
     // 步骤 7: 设置录像完成回调（如果有）
     if (recording_completion_callback_) {
@@ -572,11 +777,11 @@ void MosaicStreamPipeline::setRecordingCompletionCallback(
 /**
  * @brief 马赛克流处理主循环（运行在 worker_ 线程中）
  *
- * 使用 FrameHub 的通知机制替代固定 sleep，当任何帧源有新数据时立即触发合成。
+ * 使用单调时钟的绝对周期调度，以稳定输出配置帧率。
  * 主要流程：
- * 1. 按输出帧率限制合成频率（frame_period）
- * 2. 使用 waitForNew 等待任意帧源的新帧到达
- * 3. 调用 composeFrame() 执行实际拼图合成
+ * 1. 按 frame_period 唤醒；超时后跳过旧周期，避免累计漂移
+ * 2. 获取同步帧组，暂时没有新组时复用各路最新帧
+ * 3. 调用 composeDirectFrame() 生成 DMA 拼图任务
  * 4. 将合成帧提交给 media_service_ 进行编码推流
  */
 void MosaicStreamPipeline::loop() {
@@ -586,66 +791,27 @@ void MosaicStreamPipeline::loop() {
     // 计算帧间隔（纳秒）：1秒 / 帧率
     const auto frame_period = std::chrono::nanoseconds(
         1000000000LL / std::max(1, config_.fps));
+    // RT线程常规唤醒误差通常远小于2ms。超过该窗口后若仍沿用旧锚点，
+    // 下一帧会在不足一个周期内“补发”，只会制造编码队列突发和无效丢帧。
+    const auto max_catchup_lag = std::chrono::milliseconds(2);
 
-    // 需要等待的帧源列表：外部 RTSP 流 + IMX415 摄像头
-    const std::vector<FrameSource> wait_sources{
-        FrameSource::ExternalRtsp,  // 外部 RTSP 流（可见光）
-        FrameSource::Imx415,        // IMX415 摄像头（红外/热成像）
-    };
-
-    // 每个源最近处理的帧序号（用于判断是否有新帧）
-    std::vector<uint64_t> last_seq(wait_sources.size(), 0);
-
-    // 下次允许合成的时间点（帧率节流）
+    // 绝对时间锚点不会把本轮 RGA/编码提交耗时累加进下一帧周期。
     auto next_emit = std::chrono::steady_clock::now();
 
     while (running_) {
-        // ---- 多源等待策略 ----
-        // 任何一路出现新帧，都可以触发一次拼图刷新；
-        // 同时按源分别等待，避免单一路卡死把整个 mosaic 节奏拖住。
-        bool has_new = false;
-
-        // 先看序号再等待，避免依次等待两路给新鲜帧额外增加半帧以上延迟
-        std::vector<FrameHub::FrameSnapshot> seq_snapshot;
-        hub_->snapshot(wait_sources, seq_snapshot); // 获取各源当前快照序号
-        for (size_t i = 0; i < wait_sources.size(); ++i) {
-            if (seq_snapshot[i].seq > last_seq[i]) has_new = true; // 任意源序号增加即视为有新帧
-        }
-
-        // 如果尚未检测到新帧，逐个等待（每路最多等 2ms，确保低延迟响应）
-        const auto per_source_wait = std::chrono::milliseconds(2);
-        for (size_t i = 0; i < wait_sources.size() && !has_new; ++i) {
-            // 只要有任一路有新帧，就继续检查其他路，最后一起触发拼图刷新
-            has_new = hub_->waitForNew(wait_sources[i], last_seq[i], per_source_wait) || has_new;
-        }
-
-        // 刷新各源最新序号
-        hub_->snapshot(wait_sources, seq_snapshot);
-        for (size_t i = 0; i < wait_sources.size(); ++i) {
-            last_seq[i] = seq_snapshot[i].seq;
-        }
-
-        // 如果仍然没有新帧，继续循环等待
-        if (!has_new) {
-            continue;
-        }
-
-        // ---- 帧率节流 ----
-        // 多路源可能合计产生 60fps 以上的更新。严格按输出 fps 合成，防止
-        // 重复拼接最终会被 latest-only 编码队列丢掉的中间帧。
-        const auto now = std::chrono::steady_clock::now();
+        auto now = std::chrono::steady_clock::now();
         if (now < next_emit) {
-            std::this_thread::sleep_until(next_emit); // 还没到下一次合成时间，休眠等待
-        } else if (now - next_emit > frame_period) {
-            // 处理超时后直接追到当前周期，避免延迟按帧持续累积
+            std::this_thread::sleep_until(next_emit);
+            if (!running_) break;
+            now = std::chrono::steady_clock::now();
+        } else if (now - next_emit > max_catchup_lag) {
+            // 不补发过期帧；直接重锚到当前时刻，保持实时性。
             next_emit = now;
         }
-        next_emit += frame_period; // 更新下次合成时间
+        next_emit += frame_period;
 
-        // ---- 合成马赛克帧 ----
-        // 真正的拼图动作集中在 composeFrame()，这里保持主循环尽量薄。
-        // 好处是后续如果要做"拼图算法替换 / 叠字 / 时间戳 / 版式切换"，
-        // 只需聚焦 composeFrame() 一处。
+        // 每个30Hz周期都提交一帧。某一路短期没有新帧时复用其最新DMA快照，
+        // 不再因为低帧率源或网络抖动把整个输出时钟降到25fps。
         ComposedFrame composed;
         const bool direct = composeDirectFrame(composed);
         if (!direct) continue;
@@ -671,59 +837,52 @@ void MosaicStreamPipeline::loop() {
 
 bool MosaicStreamPipeline::composeDirectFrame(ComposedFrame& output) {
     if (!hub_) return false;
-    const std::vector<FrameSource> sources{
-        FrameSource::ExternalRtsp, FrameSource::Imx415};
-    std::vector<FrameHub::FrameSnapshot> snapshot;
+    const auto& sources = kMosaicFrameSources;
+    FrameHub::SnapshotArray snapshot{};
 
     if (config_.sync_enabled) {
-        FrameHub::SyncResult pair;
-        if (hub_->takeSynchronized(
-                sources[0], sources[1],
+        FrameHub::SyncGroupResult group;
+        if (hub_->takeSynchronizedGroup(
+                sources,
                 static_cast<int64_t>(std::max(1, config_.sync_threshold_ms)) * 1000000LL,
-                pair)) {
-            snapshot = {std::move(pair.first), std::move(pair.second)};
-            ++sync_pairs_;
+                group)) {
+            snapshot = std::move(group.frames);
+            ++sync_groups_;
             sync_fail_streak_ = 0;
             sync_skip_cooldown_ = 0;
-            sync_drop_first_ += pair.dropped_first;
-            sync_drop_second_ += pair.dropped_second;
-            const int64_t delta = std::llabs(pair.delta_ns);
-            sync_delta_total_ns_ += delta;
-            sync_delta_max_ns_ = std::max(sync_delta_max_ns_, delta);
-            last_synced_snapshot_ = snapshot;
-            if (sync_pairs_ % 100 == 0) {
-                std::cout << "[FrameSync] pairs=" << sync_pairs_
-                          << " avg_ms=" << (sync_delta_total_ns_ / sync_pairs_ / 1000000.0)
-                          << " max_ms=" << (sync_delta_max_ns_ / 1000000.0)
-                          << " drops=" << sync_drop_first_ << ',' << sync_drop_second_ << '\n';
+            for (size_t i = 0; i < group.source_count &&
+                               i < sync_drops_.size(); ++i) {
+                sync_drops_[i] += group.dropped[i];
+            }
+            sync_span_total_ns_ += group.span_ns;
+            sync_span_max_ns_ = std::max(sync_span_max_ns_, group.span_ns);
+            if (sync_groups_ % 100 == 0) {
+                std::cout << "[FrameSync] groups=" << sync_groups_
+                          << " avg_span_ms="
+                          << (sync_span_total_ns_ / sync_groups_ / 1000000.0)
+                          << " max_span_ms=" << (sync_span_max_ns_ / 1000000.0)
+                          << " drops=";
+                for (size_t i = 0; i < sync_drops_.size(); ++i) {
+                    if (i != 0) std::cout << ',';
+                    std::cout << sync_drops_[i];
+                }
+                std::cout << '\n';
             }
         } else {
-            sync_drop_first_ += pair.dropped_first;
-            sync_drop_second_ += pair.dropped_second;
-            ++sync_fail_streak_;
-            if (last_synced_snapshot_.size() == sources.size()) {
-                const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                int64_t newest_ns = 0;
-                for (const auto& item : last_synced_snapshot_) {
-                    newest_ns = std::max(newest_ns, item.capture_mono_ns);
-                }
-                // 短暂无新配对时重复上一组配对帧，不能退回“两路各取最新”。
-                // 超过500ms则认为源已停滞，回退当前快照以便离线状态及时显现。
-                if (newest_ns > 0 && now_ns - newest_ns <= 500000000LL) {
-                    snapshot = last_synced_snapshot_;
-                } else {
-                    last_synced_snapshot_.clear();
-                }
+            for (size_t i = 0; i < group.source_count &&
+                               i < sync_drops_.size(); ++i) {
+                sync_drops_[i] += group.dropped[i];
             }
-            if (snapshot.empty()) hub_->snapshot(sources, snapshot);
+            ++sync_fail_streak_;
+            // 缺少完整同步组时立即回退为各路最新帧。断流源会在 stale 检查中
+            // 清空并显示固定占位，不能阻塞其余在线相机。
+            hub_->snapshot(sources, snapshot);
         }
     } else {
         hub_->snapshot(sources, snapshot);
     }
-    if (snapshot.size() != sources.size()) return false;
-
     invalidateStaleSnapshots(snapshot, config_.source_stale_ms);
+    markFrameHubSelectionTime(snapshot);
 
     updateTelemetry(snapshot);
     last_composed_mono_ns_ = 0;
@@ -739,36 +898,33 @@ bool MosaicStreamPipeline::composeDirectFrame(ComposedFrame& output) {
                 item.timestamp.time_since_epoch()).count());
     }
 
-    std::array<bool, 2> available{{snapshot[0].dma.valid(), snapshot[1].dma.valid()}};
-    const int available_count = static_cast<int>(available[0]) + static_cast<int>(available[1]);
+    std::array<bool, kMosaicSourceCount> available{};
+    int available_count = 0;
+    for (size_t i = 0; i < available.size(); ++i) {
+        available[i] = snapshot[i].dma.valid();
+        available_count += static_cast<int>(available[i]);
+    }
     if (available_count == 0) return false;
 
-    struct OverlayItem {
-        FrameHub::FrameOverlay overlay;
-        cv::Rect content;
-        cv::Rect tile;
-        cv::Rect source;
-    };
-    std::vector<OverlayItem> overlays;
-    overlays.reserve(2);
-    std::vector<std::pair<cv::Rect, std::string>> offline_tiles;
-
-    const int rows = config_.input_mode == "vertical" ? 2 : 1;
-    const int cols = config_.input_mode == "vertical" ? 1 : 2;
-    const int tile_w = config_.width / cols;
-    const int tile_h = config_.height / rows;
-    for (int i = 0; i < 2; ++i) {
-        // 源离线时仍保留固定槽位。自动把单路竖画面扩到整张横屏，会产生巨大的
-        // 左右黑边，也会让来源位置在重连瞬间跳变，运维端很难判断哪一路掉线。
-        const cv::Rect tile{
-            (i % cols) * tile_w, (i / cols) * tile_h,
-            i % cols == cols - 1 ? config_.width - (i % cols) * tile_w : tile_w,
-            i / cols == rows - 1 ? config_.height - (i / cols) * tile_h : tile_h};
-        if (!available[i]) {
-            offline_tiles.emplace_back(
-                tile, i == 0 ? "DIRECT INPUT OFFLINE" : "IMX415 OFFLINE");
-            continue;
+    auto& overlay_plan = output.luma_overlay;
+    overlay_plan.item_count = 0;
+    overlay_plan.label_count = 0;
+    for (size_t i = 0; i < kMosaicSourceCount; ++i) {
+        const cv::Rect tile = mosaicTile(
+            static_cast<int>(i), config_.width, config_.height);
+        auto& tile_label = overlay_plan.labels[overlay_plan.label_count++];
+        tile_label.tile = tile;
+        tile_label.offline = !available[i];
+        if (i < kExternalRtspSourceCount) {
+            std::snprintf(
+                tile_label.text.data(), tile_label.text.size(),
+                available[i] ? "CAMERA %zu" : "CAMERA %zu OFFLINE", i + 1);
+        } else {
+            std::snprintf(
+                tile_label.text.data(), tile_label.text.size(),
+                available[i] ? "IMX415" : "IMX415 OFFLINE");
         }
+        if (!available[i]) continue;
         const auto& dma = snapshot[i].dma;
         TileGeometry geometry = tileGeometry(
             dma.logicalWidth(), dma.logicalHeight(), tile,
@@ -807,7 +963,8 @@ bool MosaicStreamPipeline::composeDirectFrame(ComposedFrame& output) {
         task.source_rect = raw_source;
         task.destination_rect = geometry.destination;
         task.lease = dma.lease;
-        output.dma_layers.push_back(std::move(task));
+        if (!output.addDmaLayer(std::move(task))) return false;
+        if (!output.addLatencySample(sources[i], snapshot[i].overlay)) return false;
         cv::Rect detection_source = geometry.source;
         const int detection_width = snapshot[i].overlay.source_width;
         const int detection_height = snapshot[i].overlay.source_height;
@@ -821,62 +978,22 @@ bool MosaicStreamPipeline::composeDirectFrame(ComposedFrame& output) {
                 std::max(1, static_cast<int>(std::lround(geometry.source.width * sx))),
                 std::max(1, static_cast<int>(std::lround(geometry.source.height * sy)))};
         }
-        overlays.push_back(OverlayItem{
-            snapshot[i].overlay, geometry.destination, tile, detection_source});
+        overlay_plan.items[overlay_plan.item_count++] = MosaicOverlayItem{
+            snapshot[i].overlay, geometry.destination, tile, detection_source};
     }
-    if (output.dma_layers.empty()) return false;
+    if (!output.directDma()) return false;
 
     if (config_.draw_overlay) {
-        char status[256];
         const double encoded_fps = media_service_ ? media_service_->encodedFps() : 0.0;
         const double sent_fps = media_service_ ? media_service_->sentFps() : 0.0;
         const double out_fps = sent_fps > 0.0 ? sent_fps : encoded_fps;
         const int64_t latency = media_service_ ? media_service_->lastFrameAgeMs() : 0;
-        std::snprintf(status, sizeof(status),
+        std::snprintf(overlay_plan.status.data(), overlay_plan.status.size(),
             "%.1f FPS  |  %lld ms  |  DROP %.2f%%  |  CPU %.0f%%  NPU %.0f%%  RGA %.0f%%  DDR %.0f%%",
             out_fps, static_cast<long long>(latency), telemetry_.drop_percent,
             telemetry_.cpu_percent, telemetry_.npu_percent,
             telemetry_.rga_percent, telemetry_.ddr_percent);
-        const std::string status_text(status);
-        const bool vertical_layout = config_.input_mode == "vertical";
-        output.draw_luma_overlay = [items = std::move(overlays),
-                                    offline = std::move(offline_tiles),
-                                    status_text, vertical_layout](cv::Mat& luma) {
-            // 一像素低对比分隔线让两路边界清楚，但不抢夺检测框视觉焦点。
-            if (vertical_layout) {
-                cv::line(luma, {0, luma.rows / 2}, {luma.cols, luma.rows / 2},
-                         cv::Scalar(88), 1, cv::LINE_8);
-            } else {
-                cv::line(luma, {luma.cols / 2, 0}, {luma.cols / 2, luma.rows},
-                         cv::Scalar(88), 1, cv::LINE_8);
-            }
-            for (const auto& item : items) {
-                drawTileOverlay(luma, item.overlay, item.content, item.tile, item.source);
-            }
-            for (const auto& item : offline) {
-                const cv::Rect& tile = item.first;
-                const std::string& label = item.second;
-                int baseline = 0;
-                const double scale = std::clamp(tile.width / 1800.0, 0.45, 0.7);
-                const cv::Size size = cv::getTextSize(
-                    label, cv::FONT_HERSHEY_SIMPLEX, scale, 1, &baseline);
-                cv::putText(luma, label,
-                    {tile.x + std::max(8, (tile.width - size.width) / 2),
-                     tile.y + tile.height / 2},
-                    cv::FONT_HERSHEY_SIMPLEX, scale, cv::Scalar(150), 1, cv::LINE_AA);
-            }
-            const double font_scale = std::clamp(luma.cols / 3000.0, 0.46, 0.64);
-            int baseline = 0;
-            const cv::Size text_size = cv::getTextSize(
-                status_text, cv::FONT_HERSHEY_SIMPLEX, font_scale, 1, &baseline);
-            const cv::Rect bar(0, 0, luma.cols, text_size.height + baseline + 14);
-            cv::rectangle(luma, bar, cv::Scalar(16), cv::FILLED, cv::LINE_8);
-            cv::line(luma, {0, bar.height - 1}, {luma.cols, bar.height - 1},
-                     cv::Scalar(180), 1, cv::LINE_8);
-            cv::putText(luma, status_text,
-                {(luma.cols - text_size.width) / 2, text_size.height + 4},
-                cv::FONT_HERSHEY_SIMPLEX, font_scale, cv::Scalar(235), 1, cv::LINE_AA);
-        };
+        output.luma_overlay_enabled = true;
     }
     return true;
 }
@@ -1000,7 +1117,7 @@ bool MosaicStreamPipeline::rgaBatchCompose(
 // 从 /sys/class/devfreq/dmc/load 读取 DDR 负载。
 // ============================================================================
 void MosaicStreamPipeline::updateTelemetry(
-    const std::vector<FrameHub::FrameSnapshot>& snapshot) {
+    const FrameHub::SnapshotArray& snapshot) {
     const auto now = std::chrono::steady_clock::now();
     // 每秒最多采样一次（限流）
     if (telemetry_.sampled_at.time_since_epoch().count() != 0 &&
@@ -1093,24 +1210,23 @@ void MosaicStreamPipeline::drawGlobalOverlay(cv::Mat& canvas) const {
  *
  * 优化点：
  * 1. 预分配画布与 tile 缓冲，避免每帧 alloc（1280×720 BGR ≈ 2.7MB）
- * 2. 每次重绘两路最新帧，避免为维护脏块状态而整帧 copyTo
+ * 2. 每次重绘六路最新帧，避免为维护脏块状态而整帧 copyTo
  * 3. RGA 硬件加速 resize（CPU 回退兜底）
  * 4. 三缓冲画布轮换，避免绘制与编码并发访问
  *
  * 布局逻辑：
- * - side_by_side 模式：左半（ExternalRtsp）+ 右半（Imx415）
- * - vertical 模式：上半（ExternalRtsp）+ 下半（Imx415）
- * - 单路源模式：仅有一路有数据时满屏显示
+ * - 第一行：camera1、camera2、camera3
+ * - 第二行：camera4、camera5、IMX415
+ * - 离线源保持原槽位并显示 OFFLINE，不改变其他来源的位置
  */
 cv::Mat MosaicStreamPipeline::composeFrame() {
     if (!hub_) {
         return {}; // FrameHub 未注入，返回空帧
     }
 
-    // ---- 计算布局参数 ----
-    const int rows = config_.input_mode == "vertical" ? 2 : 1;  // 垂直模式 2 行，水平模式 1 行
-    const int cols = config_.input_mode == "vertical" ? 1 : 2;  // 垂直模式 1 列，水平模式 2 列
-    const int tile_w = config_.width / cols;  // 每个 tile 的宽度
+    // ---- 固定 2x3 布局参数 ----
+    constexpr int rows = 2;
+    constexpr int cols = 3;
     const int tile_h = config_.height / rows; // 每个 tile 的高度
 
     // ---- 三缓冲画布轮换 ----
@@ -1133,26 +1249,22 @@ cv::Mat MosaicStreamPipeline::composeFrame() {
         probeRga(); // 探测 RGA 可用性
     }
 
-    // ---- 双路布局：external_rtsp + imx415 ----
-    const std::vector<FrameSource> sources{
-        FrameSource::ExternalRtsp, // 源 0: 外部 RTSP（可见光）
-        FrameSource::Imx415,       // 源 1: IMX415 摄像头（红外/热成像）
-    };
-    const std::array<int, 2> tile_source_map{{0, 1}}; // tile[0] → sources[0], tile[1] → sources[1]
-
-    std::vector<FrameHub::FrameSnapshot> snapshot;
+    const auto& sources = kMosaicFrameSources;
+    FrameHub::SnapshotArray snapshot{};
 
     // ---- 多源帧同步 ----
     // 同步回退：连续 10 次失败后跳过同步 300 帧，避免每帧 15ms 超时拖死帧率
     const bool should_try_sync = config_.sync_enabled && (sync_skip_cooldown_ <= 0);
     if (should_try_sync) {
-        FrameHub::SyncResult pair;
-        // 尝试获取同步帧对（时间戳差值在 sync_threshold_ms 以内）
-        if (!hub_->takeSynchronized(sources[0], sources[1],
-                static_cast<int64_t>(std::max(1, config_.sync_threshold_ms)) * 1000000LL, pair)) {
-            // 同步失败：累加丢弃统计
-            sync_drop_first_ += pair.dropped_first;
-            sync_drop_second_ += pair.dropped_second;
+        FrameHub::SyncGroupResult group;
+        if (!hub_->takeSynchronizedGroup(
+                sources,
+                static_cast<int64_t>(std::max(1, config_.sync_threshold_ms)) * 1000000LL,
+                group)) {
+            for (size_t i = 0; i < group.source_count &&
+                               i < sync_drops_.size(); ++i) {
+                sync_drops_[i] += group.dropped[i];
+            }
             // 退化到非同步快照（独立获取各路最新帧）
             hub_->snapshot(sources, snapshot);
             // 连续失败计数：超过 10 次则进入冷却期
@@ -1161,24 +1273,16 @@ cv::Mat MosaicStreamPipeline::composeFrame() {
                 sync_fail_streak_ = 0;
             }
         } else {
-            // 同步成功：使用同步帧对
-            snapshot = {std::move(pair.first), std::move(pair.second)};
-            ++sync_pairs_;
+            snapshot = std::move(group.frames);
+            ++sync_groups_;
             sync_fail_streak_ = 0;      // 重置连续失败计数
             sync_skip_cooldown_ = 0;    // 退出冷却期
-            sync_drop_first_ += pair.dropped_first;
-            sync_drop_second_ += pair.dropped_second;
-            // 统计同步时间差
-            const int64_t absolute_delta = std::llabs(pair.delta_ns);
-            sync_delta_total_ns_ += absolute_delta;                         // 累积差值
-            sync_delta_max_ns_ = std::max(sync_delta_max_ns_, absolute_delta); // 最大差值
-            // 每 300 对打印一次同步统计
-            if (sync_pairs_ % 300 == 0) {
-                std::cout << "[FrameSync] pairs=" << sync_pairs_
-                          << " avg_ms=" << (sync_delta_total_ns_ / sync_pairs_ / 1000000.0)
-                          << " max_ms=" << (sync_delta_max_ns_ / 1000000.0)
-                          << " drops=" << sync_drop_first_ << ',' << sync_drop_second_ << '\n';
+            for (size_t i = 0; i < group.source_count &&
+                               i < sync_drops_.size(); ++i) {
+                sync_drops_[i] += group.dropped[i];
             }
+            sync_span_total_ns_ += group.span_ns;
+            sync_span_max_ns_ = std::max(sync_span_max_ns_, group.span_ns);
         }
     } else {
         // 非同步模式（或冷却期内）：独立获取快照
@@ -1187,6 +1291,7 @@ cv::Mat MosaicStreamPipeline::composeFrame() {
     }
 
     invalidateStaleSnapshots(snapshot, config_.source_stale_ms);
+    markFrameHubSelectionTime(snapshot);
 
     // ---- 更新遥测数据 ----
     updateTelemetry(snapshot);
@@ -1205,92 +1310,49 @@ cv::Mat MosaicStreamPipeline::composeFrame() {
                 item.timestamp.time_since_epoch()).count()); // 取最晚系统时间
     }
 
-    // ---- 检测可用源数量 ----
-    int available_count = 0; // 有数据的源计数
-    int single_idx = -1;     // 单独源时的索引
-    for (int i = 0; i < 2; ++i) {
-        const int source_idx = tile_source_map[i];
-        if (source_idx < 0 || source_idx >= static_cast<int>(snapshot.size())) {
-            continue; // 索引越界，跳过
-        }
-        const auto& frame_ptr = snapshot[source_idx].frame;
-        if (frame_ptr && !frame_ptr->empty()) {
-            ++available_count;
-            single_idx = i; // 记录最后一个有数据的源索引
-        }
-    }
-
-    // ---- 单一路源模式 ----
-    // 在 3568 仅启用可见光时，直接满屏输出，避免 2x2 黑块。
-    if (available_count == 1 && single_idx >= 0) {
-        const int source_idx = tile_source_map[single_idx];
-        const cv::Mat& frame = *snapshot[source_idx].frame; // 获取帧数据
-        const cv::Rect tile(0, 0, config_.width, config_.height); // 满屏 tile
-        const TileGeometry geometry = tileGeometry(
-            frame, tile, config_.preserve_aspect_ratio, config_.aspect_mode); // 计算几何映射
-
-        // 使用 RGA 硬件加速进行 crop + resize + blit
-        if (!rgaBlit(frame, canvas, geometry.source, geometry.destination)) {
-            // RGA 失败，回退到 OpenCV CPU 路径
-            cv::resize(frame(geometry.source), tile_bufs_[0], geometry.destination.size(),
-                       0.0, 0.0, cv::INTER_LINEAR);
-            tile_bufs_[0].copyTo(canvas(geometry.destination));
-        }
-
-        // 绘制检测框叠加层
-        if (config_.draw_overlay) {
-            drawTileOverlay(canvas, snapshot[source_idx].overlay,
-                            geometry.destination, tile, geometry.source);
-        }
-
-        // 绘制全局遥测条
-        drawGlobalOverlay(canvas);
-
-        // 三缓冲轮换：切换到下一个画布
-        const int next_write = (write_idx_.load(std::memory_order_relaxed) + 1) % 3;
-        write_idx_.store(next_write, std::memory_order_relaxed);
-        return canvas;
-    }
-
-    // ---- 多路源模式（标准 side_by_side / vertical） ----
-    std::array<TileGeometry, 2> geometries{};
-    std::array<bool, 2> tile_valid{{false, false}};
+    // ---- 5 路 RTSP + IMX415 固定槽位合成 ----
+    std::array<TileGeometry, kMosaicSourceCount> geometries{};
+    std::array<bool, kMosaicSourceCount> tile_valid{};
     std::vector<std::tuple<cv::Mat, cv::Rect, cv::Rect>> rga_tasks;
-    rga_tasks.reserve(2);
-    for (int i = 0; i < 2; ++i) {
-        const int source_idx = tile_source_map[i];
-        if (source_idx < 0 || source_idx >= static_cast<int>(snapshot.size())) {
-            continue; // 索引无效
-        }
-
-        // FrameHub 保存无 OSD 的最新源帧；检测框在完成几何变换后统一绘制
-        const auto& frame_ptr = snapshot[source_idx].frame;
+    rga_tasks.reserve(kMosaicSourceCount);
+    for (size_t i = 0; i < kMosaicSourceCount; ++i) {
+        if (i >= snapshot.size()) continue;
+        const auto& frame_ptr = snapshot[i].frame;
         if (!frame_ptr || frame_ptr->empty()) {
-            continue; // 帧为空，跳过此 tile
+            continue;
         }
 
         const cv::Mat& frame = *frame_ptr;
-
-        // 计算 tile 在画布中的位置
-        int r = i / cols; // 行索引
-        int c = i % cols; // 列索引
-        const cv::Rect tile(c * tile_w, r * tile_h, tile_w, tile_h); // tile 区域
+        const cv::Rect tile = mosaicTile(
+            static_cast<int>(i), config_.width, config_.height);
         geometries[i] = tileGeometry(
-            frame, tile, config_.preserve_aspect_ratio, config_.aspect_mode); // 计算几何映射
+            frame, tile, config_.preserve_aspect_ratio, config_.aspect_mode);
         tile_valid[i] = true;
         rga_tasks.emplace_back(frame, geometries[i].source, geometries[i].destination);
     }
 
-    // 两路 crop/resize/blit 合并成一个 RGA job，避免逐 tile 同步等待和重复排队。
+    // 六路 crop/resize/blit 合并成一个 RGA job。
     const bool rga_composed = !rga_tasks.empty() && rgaBatchCompose(rga_tasks, canvas);
-    for (int i = 0; i < 2; ++i) {
-        if (!tile_valid[i]) continue;
-        const int source_idx = tile_source_map[i];
-        const cv::Mat& frame = *snapshot[source_idx].frame;
+    for (size_t i = 0; i < kMosaicSourceCount; ++i) {
+        const cv::Rect tile = mosaicTile(
+            static_cast<int>(i), config_.width, config_.height);
+        if (!tile_valid[i]) {
+            if (config_.draw_overlay) {
+                const std::string label = mosaicSourceLabel(i, true);
+                int baseline = 0;
+                const double scale = std::clamp(tile.width / 1800.0, 0.45, 0.7);
+                const cv::Size size = cv::getTextSize(
+                    label, cv::FONT_HERSHEY_SIMPLEX, scale, 1, &baseline);
+                cv::putText(canvas, label,
+                    {tile.x + std::max(8, (tile.width - size.width) / 2),
+                     tile.y + tile.height / 2},
+                    cv::FONT_HERSHEY_SIMPLEX, scale,
+                    cv::Scalar(150, 150, 150), 1, cv::LINE_AA);
+            }
+            continue;
+        }
+        const cv::Mat& frame = *snapshot[i].frame;
         const auto& geometry = geometries[i];
-        const int r = i / cols;
-        const int c = i % cols;
-        const cv::Rect tile(c * tile_w, r * tile_h, tile_w, tile_h);
 
         if (!rga_composed &&
             !rgaBlit(frame, canvas, geometry.source, geometry.destination)) {
@@ -1306,21 +1368,23 @@ cv::Mat MosaicStreamPipeline::composeFrame() {
         }
 
         if (config_.draw_overlay) {
-            drawTileOverlay(canvas, snapshot[source_idx].overlay,
+            drawTileOverlay(canvas, snapshot[i].overlay,
                             geometry.destination, tile, geometry.source);
+            cv::putText(canvas, mosaicSourceLabel(i, false),
+                {tile.x + 10, tile.y + tile.height - 12},
+                cv::FONT_HERSHEY_SIMPLEX, 0.45,
+                cv::Scalar(230, 230, 230), 1, cv::LINE_AA);
         }
     }
 
-    // ---- 绘制 tile 间分割线 ----
-    if (config_.input_mode == "side_by_side") {
-        // 左右拼接：垂直分割线
-        cv::line(canvas, {tile_w, 0}, {tile_w, config_.height},
-                 {28, 31, 36}, 2, cv::LINE_AA);
-    } else {
-        // 上下拼接：水平分割线
-        cv::line(canvas, {0, tile_h}, {config_.width, tile_h},
+    // ---- 绘制 2x3 网格线 ----
+    for (int col = 1; col < cols; ++col) {
+        const int x = col * config_.width / cols;
+        cv::line(canvas, {x, 0}, {x, config_.height},
                  {28, 31, 36}, 2, cv::LINE_AA);
     }
+    cv::line(canvas, {0, tile_h}, {config_.width, tile_h},
+             {28, 31, 36}, 2, cv::LINE_AA);
 
     // ---- 绘制全局遥测条 ----
     drawGlobalOverlay(canvas);
@@ -1330,8 +1394,6 @@ cv::Mat MosaicStreamPipeline::composeFrame() {
     write_idx_.store(next_write, std::memory_order_relaxed);
     return canvas;
 }
-
-
 
 /**
  * @brief 探测 RGA 硬件可用性（仅调用一次）

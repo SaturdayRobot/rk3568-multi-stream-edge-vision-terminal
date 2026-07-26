@@ -30,6 +30,12 @@ int64_t nowRealMs() {
         std::chrono::system_clock::now().time_since_epoch()).count(); // system_clock 返回墙上时间（可被 NTP 调整）
 }
 
+// 事件窗口使用原始采集时钟；媒体 PTS 只负责恒定帧率播放。
+// 兼容旧调用方未填写 capture_mono_ns 的编码包。
+int64_t packetCaptureNs(const EncodedPacket& packet) {
+    return packet.capture_mono_ns > 0 ? packet.capture_mono_ns : packet.pts_ns;
+}
+
 // 将毫秒时间戳转换为文件名友好的日期时间字符串（YYYYMMDD_HHMMSS 格式）
 // 参数 real_ms: 真实时间的毫秒值
 // 返回值: 如 "20260105_143025" 格式的时间字符串
@@ -55,6 +61,11 @@ std::string joinTypes(const std::set<EventType>& types, const char* separator) {
         out << eventTypeName(type);   // 将枚举转为可读名称
     }
     return out.str();
+}
+
+uint64_t detectionKey(EventType type, int camera_id) {
+    return (static_cast<uint64_t>(static_cast<uint8_t>(type)) << 32) |
+           static_cast<uint32_t>(camera_id);
 }
 
 }  // namespace
@@ -147,13 +158,14 @@ public:
     // 参数 packet: 编码包（含数据、PTS、DTS、是否关键帧等）
     // 返回值: true=写入成功，false=失败
     bool write(const EncodedPacket& packet) {
-        if (!context_ || !header_written_ || !packet.data || packet.data->empty()) return false;
+        if (!context_ || !header_written_ || packet.data.empty()) return false;
         // 将第一个数据包的 PTS 作为时间基准，后续帧转为相对时间
         if (base_pts_ns_ < 0) base_pts_ns_ = packet.pts_ns;
         AVPacket output{};
         av_init_packet(&output);                     // 初始化 AVPacket
-        output.data = packet.data->data();            // 指向帧数据（不拷贝，Muxer 内部会处理）
-        output.size = static_cast<int>(packet.data->size()); // 帧数据大小
+        // FFmpeg 旧 AVPacket ABI 使用可写指针，但 mux 路径只读应用持有的码流。
+        output.data = const_cast<uint8_t*>(packet.data.data());
+        output.size = static_cast<int>(packet.data.size()); // 帧数据大小
         output.stream_index = 0;                      // 视频流索引（始终为第一条流）
         // 时间基转换：纳秒基 -> 流时间基（90000）
         const AVRational ns_base{1, 1000000000};      // 纳秒时间基
@@ -206,10 +218,18 @@ private:
 // 参数 config: 录像器配置（包含所有可调参数）
 EventRecorder::EventRecorder(RecorderConfig config)
     : config_(std::move(config)),
-      // 队列容量至少为 32，取配置值和 32 的较大值
-      // 使用 Bounded（有界）模式，队列满时新包会覆盖旧包（自动丢弃）
-      packet_queue_(static_cast<size_t>(std::max(32, config_.packet_queue_size)),
-                    pipeline::QueueMode::Bounded) {}
+      packet_queue_(static_cast<size_t>(std::clamp(
+                        config_.packet_queue_size, 32,
+                        static_cast<int>(kMaxPacketQueueCapacity))),
+                    pipeline::QueueMode::Bounded),
+      pending_events_(static_cast<size_t>(std::clamp(
+          config_.pending_event_capacity, 1,
+          static_cast<int>(kMaxPendingEventCapacity)))),
+      ring_(static_cast<size_t>(std::clamp(
+          config_.ring_packet_capacity, 1,
+          static_cast<int>(kMaxRingPacketCapacity)))),
+      ring_bytes_capacity_(static_cast<size_t>(
+          std::clamp(config_.ring_max_mb, 1, 512)) * 1024U * 1024U) {}
 
 // 析构函数：停止录像器，等待工作线程结束
 EventRecorder::~EventRecorder() { stop(); }
@@ -222,6 +242,8 @@ EventRecorder::~EventRecorder() { stop(); }
 bool EventRecorder::start(const std::vector<uint8_t>& codec_header, int width, int height) {
     if (!config_.enabled) return true;  // 配置未启用，直接返回成功（避免无意义操作）
     if (running_.exchange(true)) return true; // 原子交换，已在运行则忽略本次调用
+    lifecycle_.reset();
+    muxer_.reset();
     codec_header_ = codec_header; // 保存编解码头数据
     width_ = width;              // 保存帧宽度
     height_ = height;            // 保存帧高度
@@ -234,6 +256,12 @@ bool EventRecorder::start(const std::vector<uint8_t>& codec_header, int width, i
         running_.store(false); // 恢复运行标志
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(event_mutex_);
+        pending_events_.clear();
+        detection_history_.clear();
+        detection_latched_.clear();
+    }
     packet_queue_.reset();       // 重置队列状态（丢弃残留数据）
     cleanupRetention();          // 启动时先清理旧文件，确保存储空间充足
     worker_ = std::thread(&EventRecorder::workerLoop, this); // 启动工作线程
@@ -245,6 +273,8 @@ void EventRecorder::stop() {
     if (!running_.exchange(false)) return; // 原子设置为 false，返回旧值判断是否已在运行中
     packet_queue_.close(); // 关闭阻塞队列，使 workerLoop 中的 pop 能正常退出
     if (worker_.joinable()) worker_.join(); // 等待工作线程结束
+    lifecycle_.reset();
+    muxer_.reset();
 }
 
 // 提交编码包到内部队列（由编码器线程调用）
@@ -258,7 +288,7 @@ void EventRecorder::submitPacket(std::shared_ptr<EncodedPacket> packet) {
 void EventRecorder::trigger(const Event& event) {
     if (!running_.load()) return; // 录像器未运行，忽略
     std::lock_guard<std::mutex> lock(event_mutex_);
-    pending_events_.push_back(event); // 直接推入待处理事件队列
+    enqueueEventLocked(event);
 }
 
 // 更新检测状态（带滑动窗口确认防抖）
@@ -270,11 +300,17 @@ void EventRecorder::trigger(const Event& event) {
 void EventRecorder::updateDetection(EventType type, bool detected, int64_t mono_ns,
                                     int64_t real_ms, int camera_id) {
     if (!running_.load()) return;
-    bool confirmed = false;
     {
         std::lock_guard<std::mutex> lock(event_mutex_);
-        // 为该事件类型维护一个滑动窗口检测历史
-        auto& history = detection_history_[type];
+        const auto raw_type = static_cast<unsigned>(type);
+        if (raw_type > static_cast<unsigned>(EventType::RtspDisconnected) ||
+            camera_id < -1 || camera_id > 6) {
+            dropped_events_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // 每个“事件类型 + 摄像头”维护独立窗口，真实多机位之间不会互相清除状态。
+        const uint64_t key = detectionKey(type, camera_id);
+        auto& history = detection_history_[key];
         history.push_back(detected); // 记录当前帧的检测结果
         // 保持窗口大小不超过 confirm_window（滑动窗口截断）
         while (history.size() > static_cast<size_t>(std::max(1, config_.confirm_window))) {
@@ -282,11 +318,39 @@ void EventRecorder::updateDetection(EventType type, bool detected, int64_t mono_
         }
         // 统计窗口内的正向检测次数
         const int positives = static_cast<int>(std::count(history.begin(), history.end(), true));
-        // 确认条件：当前帧检测为 true 且窗口内正向次数 >= 最小确认阈值
-        confirmed = detected && positives >= std::max(1, config_.confirm_min_positive);
-        // 确认后生成事件并推入待处理队列
-        if (confirmed) pending_events_.push_back(Event{type, mono_ns, real_ms, 1.0F, camera_id});
+        auto& latched = detection_latched_[key];
+        const bool confirmed =
+            detected && positives >= std::max(1, config_.confirm_min_positive);
+        // 只在阴性 -> 确认阳性的上升沿生成一次事件。持续阳性不再无限延长录像。
+        if (confirmed && !latched) {
+            enqueueEventLocked(Event{type, mono_ns, real_ms, 1.0F, camera_id});
+            latched = true;
+        } else if (positives == 0) {
+            // 完整阴性窗口后重新布防，抑制单帧抖动导致重复触发。
+            latched = false;
+        }
     }
+}
+
+bool EventRecorder::enqueueEventLocked(const Event& event) {
+    const auto raw_type = static_cast<unsigned>(event.type);
+    if (raw_type > static_cast<unsigned>(EventType::RtspDisconnected) ||
+        event.camera_id < -1 || event.camera_id > 6) {
+        dropped_events_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    for (size_t index = 0; index < pending_events_.size(); ++index) {
+        auto& pending = pending_events_[index];
+        if (pending.type == event.type && pending.camera_id == event.camera_id) {
+            pending = event;
+            coalesced_events_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    if (pending_events_.pushBackDropOld(event)) {
+        dropped_events_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
 }
 
 // 设置录制完成回调函数
@@ -317,32 +381,39 @@ void EventRecorder::workerLoop() {
             std::cerr << "[EventRecorder] packet queue overflow, dropped="
                       << (current_drops - observed_drops) << ", resetting at next IDR\n";
             observed_drops = current_drops;
-            if (recording_) finishRecording(false); // 异常中断当前录制
-            ring_.clear();                           // 清空环形缓冲区（数据已不连续）
+            if (lifecycle_.recording) finishRecording(false); // 异常中断当前录制
+            clearRing();                             // 清空环形缓冲区（数据已不连续）
         }
         // --- 步骤 2: 消费待处理事件 ---
-        std::deque<Event> events;
+        size_t event_count = 0;
         {
             std::lock_guard<std::mutex> lock(event_mutex_);
-            events.swap(pending_events_); // 原子交换：批量取出所有待处理事件
+            while (!pending_events_.empty() &&
+                   event_count < event_drain_scratch_.size()) {
+                event_drain_scratch_[event_count++] = pending_events_.front();
+                pending_events_.popFront();
+            }
         }
-        for (const auto& event : events) processEvent(event); // 逐个处理事件（更新截止时间等）
+        for (size_t index = 0; index < event_count; ++index) {
+            processEvent(event_drain_scratch_[index]);
+        }
 
         // --- 步骤 3: 从编码包队列中取出一个包 ---
         std::shared_ptr<EncodedPacket> packet;
         // 带超时的阻塞弹出：100ms 超时用于定期检查 running_ 状态
         if (!packet_queue_.pop(packet, std::chrono::milliseconds(100))) continue;
         if (!packet) continue;                       // 空包跳过
-        ring_.push_back(packet);                     // 追加到环形缓冲区
-        trimRing();                                   // 按缓存时长限制修剪多余的旧帧
+        if (appendRingPacket(packet)) {
+            trimRing();                               // 时间、包数和字节三重限制
+        }
 
         // --- 步骤 4: 尝试开始录制（需在关键帧处启动） ---
         bool started_with_snapshot = false;
-        if (start_requested_ && !recording_)
+        if (lifecycle_.start_requested && !lifecycle_.recording)
             started_with_snapshot = beginRecording(packet); // 在下一个关键帧处启动录制
 
         // --- 步骤 5: 在录制中写入帧 ---
-        if (recording_ && !started_with_snapshot) {
+        if (lifecycle_.recording && !started_with_snapshot) {
             if (!muxer_->write(*packet)) { // 尝试写入当前帧
                 std::cerr << "[EventRecorder] packet write failed, closing damaged clip\n";
                 finishRecording(false);    // 写入失败则中断录制
@@ -350,28 +421,42 @@ void EventRecorder::workerLoop() {
             }
         }
         // --- 步骤 6: 检查是否到达录制截止时间 ---
-        if (recording_ && packet->pts_ns >= deadline_mono_ns_) finishRecording(true);
+        if (lifecycle_.recording &&
+            packetCaptureNs(*packet) >= lifecycle_.deadline_mono_ns) {
+            finishRecording(true);
+        }
     }
     // 退出循环后（stop 已调用），如果还在录制中则异常结束
-    if (recording_) finishRecording(false);
+    if (lifecycle_.recording) finishRecording(false);
+    clearRing();
+    lifecycle_.reset();
+    muxer_.reset();
 }
 
 // 处理单个事件：将事件类型加入当前片段类型集合，更新录制截止时间
 // 参数 event: 待处理的事件
 void EventRecorder::processEvent(const Event& event) {
-    event_types_.insert(event.type); // 记录该事件类型（用于文件名和元数据）
+    lifecycle_.event_types.insert(event.type); // 记录该事件类型（用于文件名和元数据）
     // 计算新截止时间 = 事件触发时刻 + 事件后录制时长（秒转纳秒）
     const int64_t post_ns = static_cast<int64_t>(std::max(0, config_.post_seconds)) * 1000000000LL;
     const int64_t new_deadline = event.capture_mono_ns + post_ns;
-    if (!recording_ && !start_requested_) {
+    if (!lifecycle_.recording && !lifecycle_.start_requested) {
         // 首次事件：记录触发时刻和截止时间，设置开始请求标志
-        trigger_mono_ns_ = event.capture_mono_ns; // 触发时刻（单调时钟纳秒）
-        trigger_real_ms_ = event.capture_real_ms > 0 ? event.capture_real_ms : nowRealMs(); // 触发时刻（真实毫秒）
-        deadline_mono_ns_ = new_deadline;         // 初始截止时间
-        start_requested_ = true;                   // 请求在下个关键帧开始录制
+        lifecycle_.trigger_mono_ns = event.capture_mono_ns; // 触发时刻（单调时钟纳秒）
+        lifecycle_.trigger_real_ms =
+            event.capture_real_ms > 0 ? event.capture_real_ms : nowRealMs();
+        const int max_clip_seconds = std::max(
+            std::max(1, config_.post_seconds), config_.max_clip_seconds);
+        lifecycle_.clip_limit_mono_ns = event.capture_mono_ns +
+            static_cast<int64_t>(max_clip_seconds) * 1000000000LL;
+        lifecycle_.deadline_mono_ns =
+            std::min(new_deadline, lifecycle_.clip_limit_mono_ns);
+        lifecycle_.start_requested = true;         // 请求在下个关键帧开始录制
     } else {
-        // 已在录制中或有待处理请求：延长截止时间（取最大值）
-        deadline_mono_ns_ = std::max(deadline_mono_ns_, new_deadline);
+        // 新事件可以延长片段，但永远不能越过首次触发时计算的硬截止时间。
+        lifecycle_.deadline_mono_ns = std::min(
+            std::max(lifecycle_.deadline_mono_ns, new_deadline),
+            lifecycle_.clip_limit_mono_ns);
     }
 }
 
@@ -381,13 +466,13 @@ void EventRecorder::processEvent(const Event& event) {
 bool EventRecorder::beginRecording(const std::shared_ptr<EncodedPacket>& current) {
     if (ring_.empty() || !current) return false;
     // 计算回溯目标时间 = 触发时刻 - 事件前录制时长（秒）
-    const int64_t target = trigger_mono_ns_ -
+    const int64_t target = lifecycle_.trigger_mono_ns -
         static_cast<int64_t>(std::max(0, config_.pre_seconds)) * 1000000000LL;
     // 在环形缓冲区中寻找最合适的关键帧作为起始帧：
     // 优先选择 <= 目标时间的关键帧，确保录制片段能覆盖事件前内容
     size_t start = ring_.size(); // 默认为 ring_.size() 表示未找到
     for (size_t i = 0; i < ring_.size(); ++i) {
-        if (ring_[i]->key_frame && ring_[i]->pts_ns <= target) start = i;
+        if (ring_[i]->key_frame && packetCaptureNs(*ring_[i]) <= target) start = i;
     }
     // 如果找不到在目标之前的关键帧（目标时间太早），退而求其次使用最早的关键帧
     if (start == ring_.size()) {
@@ -398,10 +483,12 @@ bool EventRecorder::beginRecording(const std::shared_ptr<EncodedPacket>& current
     if (start == ring_.size()) return false; // 缓冲区中没有任何关键帧，无法开始录制
 
     // 生成输出文件名：时间戳 + 事件类型 + .mp4
-    const std::string type_name = joinTypes(event_types_, "_"); // 如 "Person_Fire"
-    const std::string base = timestampForFile(trigger_real_ms_) + "_" + type_name + ".mp4";
-    final_path_ = (std::filesystem::path(config_.output_dir) / base).string(); // 完整目标路径
-    std::string temp_path = final_path_ + ".part"; // 临时文件路径（写入完成后重命名）
+    const std::string type_name = joinTypes(lifecycle_.event_types, "_");
+    const std::string base =
+        timestampForFile(lifecycle_.trigger_real_ms) + "_" + type_name + ".mp4";
+    lifecycle_.final_path =
+        (std::filesystem::path(config_.output_dir) / base).string();
+    std::string temp_path = lifecycle_.final_path + ".part";
     // 创建 Muxer 并打开临时文件
     muxer_ = std::make_unique<Muxer>();
     if (!muxer_->open(temp_path, codec_header_, width_, height_)) {
@@ -410,7 +497,8 @@ bool EventRecorder::beginRecording(const std::shared_ptr<EncodedPacket>& current
         return false;
     }
     // 计算片段开始真实时间（反推：触发时间 - 起始帧与触发帧的时间差）
-    clip_start_real_ms_ = trigger_real_ms_ - (trigger_mono_ns_ - ring_[start]->pts_ns) / 1000000LL;
+    lifecycle_.clip_start_real_ms = lifecycle_.trigger_real_ms -
+        (lifecycle_.trigger_mono_ns - packetCaptureNs(*ring_[start])) / 1000000LL;
     // 将起始帧及其之后的环形缓冲区内容全部写入 MP4
     for (size_t i = start; i < ring_.size(); ++i) {
         if (!muxer_->write(*ring_[i])) {
@@ -418,9 +506,9 @@ bool EventRecorder::beginRecording(const std::shared_ptr<EncodedPacket>& current
             return false;
         }
     }
-    recording_ = true;       // 设置录制中状态
-    start_requested_ = false; // 清除开始请求标志
-    std::cout << "[EventRecorder] recording " << final_path_ << '\n';
+    lifecycle_.recording = true;
+    lifecycle_.start_requested = false;
+    std::cout << "[EventRecorder] recording " << lifecycle_.final_path << '\n';
     return true;
 }
 
@@ -430,23 +518,23 @@ void EventRecorder::finishRecording(bool complete) {
     if (!muxer_) return; // 没有活动的 Muxer，直接返回
     const bool trailer_ok = muxer_->close(complete); // 关闭复用器（complete 时写入 MP4 trailer）
     muxer_.reset(); // 释放 Muxer 实例
-    const std::string temp_path = final_path_ + ".part"; // 临时文件路径
+    const std::string temp_path = lifecycle_.final_path + ".part";
     bool renamed = false;
     if (complete && trailer_ok) {
         // 正常完成：将 .part 临时文件重命名为正式 .mp4 文件
         std::error_code error;
-        std::filesystem::rename(temp_path, final_path_, error);
+        std::filesystem::rename(temp_path, lifecycle_.final_path, error);
         renamed = !error; // 重命名成功则 renamed=true
         if (error) std::cerr << "[EventRecorder] rename failed: " << error.message() << '\n';
     }
 
     // 构建录制元数据
     RecordingMetadata metadata;
-    metadata.file_path = renamed ? final_path_ : temp_path; // 成功用正式路径，失败用临时路径
-    metadata.event_types = joinTypes(event_types_, ",");    // 逗号分隔的事件类型列表
-    metadata.start_real_ms = clip_start_real_ms_;           // 片段开始时间
+    metadata.file_path = renamed ? lifecycle_.final_path : temp_path;
+    metadata.event_types = joinTypes(lifecycle_.event_types, ",");
+    metadata.start_real_ms = lifecycle_.clip_start_real_ms;
     metadata.end_real_ms = nowRealMs();                      // 片段结束时间（当前时刻）
-    metadata.trigger_real_ms = trigger_real_ms_;             // 事件触发时间
+    metadata.trigger_real_ms = lifecycle_.trigger_real_ms;
     metadata.complete = renamed;                             // 是否成功完成
     std::error_code error;
     metadata.file_size_bytes = std::filesystem::file_size(metadata.file_path, error); // 文件大小
@@ -458,14 +546,20 @@ void EventRecorder::finishRecording(bool complete) {
     }
     if (callback) callback(metadata); // 触发录制完成回调
 
-    recording_ = false; // 清除录制中标志
+    lifecycle_.recording = false;
     // 溢出或写入失败时保持事件状态，等待从下一个 IDR 帧重试录制
-    const bool retry = !complete && running_.load() && deadline_mono_ns_ > 0;
-    start_requested_ = retry;      // 如果需要重试，重新设置开始请求
-    if (!retry) event_types_.clear(); // 不需要重试则清空事件类型集合
-    if (!complete) ring_.clear();      // 异常中断时清空环形缓冲区（数据可能不连续）
-    final_path_.clear();              // 清空文件路径
-    if (renamed) cleanupRetention();  // 成功生成新文件后触发存储清理
+    const bool retry =
+        !complete && running_.load() && lifecycle_.deadline_mono_ns > 0;
+    lifecycle_.start_requested = retry;
+    if (!retry) {
+        lifecycle_.reset();
+    } else {
+        lifecycle_.clip_start_real_ms = 0;
+        lifecycle_.final_path.clear();
+    }
+    if (!complete) clearRing();        // 异常中断时清空环形缓冲区（数据可能不连续）
+    // 正常片段和异常 .part 都占用磁盘，结束写入后统一执行保留策略。
+    cleanupRetention();
 }
 
 // 修剪环形缓冲区：移除超出缓存时长的旧帧，控制内存占用
@@ -475,9 +569,53 @@ void EventRecorder::trimRing() {
     const int64_t max_ns = static_cast<int64_t>(std::max(config_.cache_seconds,
         config_.pre_seconds + 2)) * 1000000000LL;
     // 从队列头部开始移除超出时间窗口的帧
-    while (ring_.size() > 1 && ring_.back()->pts_ns - ring_.front()->pts_ns > max_ns) {
-        ring_.pop_front(); // 丢弃最旧的帧
+    while (ring_.size() > 1 &&
+           packetCaptureNs(*ring_.back()) - packetCaptureNs(*ring_.front()) > max_ns) {
+        dropRingFront(false); // 时间窗正常淘汰，不计入容量超限
     }
+}
+
+bool EventRecorder::appendRingPacket(
+        const std::shared_ptr<EncodedPacket>& packet) {
+    if (!packet) return false;
+    const size_t packet_bytes = packet->data.size();
+    if (packet_bytes > ring_bytes_capacity_) {
+        dropped_ring_packets_.fetch_add(1, std::memory_order_relaxed);
+        dropped_ring_bytes_.fetch_add(packet_bytes, std::memory_order_relaxed);
+        return false;
+    }
+    while (!ring_.empty() &&
+           (ring_.full() ||
+            ring_bytes_ > ring_bytes_capacity_ - packet_bytes)) {
+        dropRingFront(true);
+    }
+    if (!ring_.pushBack(packet)) {
+        dropped_ring_packets_.fetch_add(1, std::memory_order_relaxed);
+        dropped_ring_bytes_.fetch_add(packet_bytes, std::memory_order_relaxed);
+        return false;
+    }
+    ring_bytes_ += packet_bytes;
+    ring_bytes_metric_.store(ring_bytes_, std::memory_order_relaxed);
+    return true;
+}
+
+void EventRecorder::dropRingFront(bool capacity_drop) {
+    if (ring_.empty()) return;
+    const auto& packet = ring_.front();
+    const size_t bytes = packet ? packet->data.size() : 0;
+    ring_bytes_ = bytes > ring_bytes_ ? 0 : ring_bytes_ - bytes;
+    if (capacity_drop) {
+        dropped_ring_packets_.fetch_add(1, std::memory_order_relaxed);
+        dropped_ring_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    ring_.popFront();
+    ring_bytes_metric_.store(ring_bytes_, std::memory_order_relaxed);
+}
+
+void EventRecorder::clearRing() {
+    ring_.clear();
+    ring_bytes_ = 0;
+    ring_bytes_metric_.store(0, std::memory_order_relaxed);
 }
 
 // 清理存储目录中的旧文件
@@ -491,11 +629,17 @@ void EventRecorder::cleanupRetention() {
     std::vector<Entry> files;
     uint64_t total = 0;
     std::error_code error;
-    // 遍历输出目录，收集所有 .mp4 文件及其元信息
+    // 完整 .mp4 和异常退出遗留的 .mp4.part 都必须计入限额。
     for (const auto& item : fs::directory_iterator(config_.output_dir, error)) {
-        if (!item.is_regular_file() || item.path().extension() != ".mp4") continue; // 仅处理普通 .mp4 文件
-        const uint64_t size = item.file_size(error); // 获取文件大小
-        files.push_back({item.path(), size, item.last_write_time(error)}); // 记录文件条目
+        std::error_code item_error;
+        if (!item.is_regular_file(item_error) || item_error) continue;
+        const auto extension = item.path().extension();
+        if (extension != ".mp4" && extension != ".part") continue;
+        const uint64_t size = item.file_size(item_error);
+        if (item_error) continue;
+        const auto write_time = item.last_write_time(item_error);
+        if (item_error) continue;
+        files.push_back({item.path(), size, write_time});
         total += size; // 累加总大小
     }
     // 按修改时间升序排列（最旧的文件排在最前面）
@@ -511,13 +655,27 @@ void EventRecorder::cleanupRetention() {
     };
     const uint64_t min_free = static_cast<uint64_t>(std::max(0, config_.min_free_space_mb)) * 1024 * 1024;
     size_t index = 0; // 从最旧的文件开始逐个删除
+    size_t removed_files = 0;
+    uint64_t removed_bytes = 0;
     while (index < files.size() &&
            ((config_.max_files > 0 && files.size() - index > static_cast<size_t>(config_.max_files)) || // 超过文件数限制
             (max_bytes > 0 && total > max_bytes) ||     // 超过总存储大小限制
             freeBytes() < min_free)) {                   // 磁盘空闲空间不足
-        fs::remove(files[index].path, error); // 删除该文件
-        if (!error) total -= files[index].size; // 成功删除后更新总大小
+        std::error_code remove_error;
+        if (fs::remove(files[index].path, remove_error) && !remove_error) {
+            total -= files[index].size;
+            removed_bytes += files[index].size;
+            ++removed_files;
+        } else if (remove_error) {
+            std::cerr << "[EventRecorder] retention remove failed: "
+                      << files[index].path << ": " << remove_error.message() << '\n';
+        }
         ++index; // 继续下一个文件
+    }
+    if (removed_files > 0) {
+        std::cout << "[EventRecorder] retention removed " << removed_files
+                  << " file(s), " << (removed_bytes / (1024 * 1024))
+                  << " MiB; remaining=" << (total / (1024 * 1024)) << " MiB\n";
     }
 }
 

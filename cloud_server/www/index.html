@@ -1,0 +1,953 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RK3568 边缘终端 OTA 管理平台</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #f5f7fa;
+            color: #333;
+        }
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 20px 40px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        .header h1 {
+            font-size: 24px;
+            margin-bottom: 5px;
+        }
+        .header .status {
+            font-size: 14px;
+            opacity: 0.9;
+        }
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+            padding: 20px 40px;
+        }
+        .card {
+            background: white;
+            border-radius: 10px;
+            padding: 20px;
+            margin-bottom: 20px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+        }
+        .card h2 {
+            font-size: 18px;
+            margin-bottom: 15px;
+            color: #444;
+            border-bottom: 2px solid #667eea;
+            padding-bottom: 10px;
+        }
+        .device-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+            gap: 15px;
+        }
+        .device-card {
+            background: #f8f9fa;
+            border-radius: 8px;
+            padding: 15px;
+            border-left: 4px solid #ddd;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .device-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+        }
+        .device-card.online {
+            border-left-color: #4caf50;
+        }
+        .device-card.offline {
+            border-left-color: #f44336;
+        }
+        .device-name {
+            font-weight: 600;
+            font-size: 16px;
+            margin-bottom: 8px;
+        }
+        .device-info {
+            font-size: 13px;
+            color: #666;
+        }
+        .device-info span {
+            margin-right: 15px;
+        }
+        .device-actions {
+            margin-top: 12px;
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .btn {
+            padding: 6px 12px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 13px;
+            transition: all 0.2s;
+        }
+        .btn-primary {
+            background: #667eea;
+            color: white;
+        }
+        .btn-primary:hover {
+            background: #5568d3;
+        }
+        .btn-success {
+            background: #4caf50;
+            color: white;
+        }
+        .btn-success:hover {
+            background: #43a047;
+        }
+        .btn-warning {
+            background: #ff9800;
+            color: white;
+        }
+        .btn-warning:hover {
+            background: #fb8c00;
+        }
+        .btn-danger {
+            background: #f44336;
+            color: white;
+        }
+        .btn-danger:hover {
+            background: #e53935;
+        }
+        .btn-secondary {
+            background: #6c757d;
+            color: white;
+        }
+        .btn-secondary:hover {
+            background: #5a6268;
+        }
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.5);
+            z-index: 1000;
+        }
+        .modal.active {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .modal-content {
+            background: white;
+            border-radius: 10px;
+            padding: 25px;
+            max-width: 700px;
+            width: 90%;
+            max-height: 80vh;
+            overflow-y: auto;
+        }
+        .modal-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+        }
+        .modal-header h3 {
+            font-size: 18px;
+        }
+        .modal-close {
+            background: none;
+            border: none;
+            font-size: 24px;
+            cursor: pointer;
+            color: #999;
+        }
+        .modal-close:hover {
+            color: #333;
+        }
+        .form-group {
+            margin-bottom: 15px;
+        }
+        .form-group label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: 500;
+            color: #555;
+        }
+        .form-group input,
+        .form-group select,
+        .form-group textarea {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid #ddd;
+            border-radius: 5px;
+            font-size: 14px;
+        }
+        .form-group textarea {
+            min-height: 100px;
+            font-family: monospace;
+        }
+        .form-row {
+            display: flex;
+            gap: 15px;
+        }
+        .form-row .form-group {
+            flex: 1;
+        }
+        .tabs {
+            display: flex;
+            gap: 5px;
+            margin-bottom: 20px;
+            border-bottom: 2px solid #eee;
+        }
+        .tab {
+            padding: 10px 20px;
+            background: none;
+            border: none;
+            cursor: pointer;
+            font-size: 14px;
+            color: #666;
+            border-bottom: 2px solid transparent;
+            margin-bottom: -2px;
+        }
+        .tab.active {
+            color: #667eea;
+            border-bottom-color: #667eea;
+        }
+        .tab-content {
+            display: none;
+        }
+        .tab-content.active {
+            display: block;
+        }
+        .command-history {
+            max-height: 300px;
+            overflow-y: auto;
+        }
+        .command-item {
+            padding: 10px;
+            border-bottom: 1px solid #eee;
+        }
+        .command-item:last-child {
+            border-bottom: none;
+        }
+        .command-type {
+            font-weight: 600;
+            color: #667eea;
+        }
+        .command-time {
+            font-size: 12px;
+            color: #999;
+        }
+        .command-status {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 3px;
+            font-size: 12px;
+            margin-left: 10px;
+        }
+        .command-status.success {
+            background: #e8f5e9;
+            color: #4caf50;
+        }
+        .command-status.pending {
+            background: #fff3e0;
+            color: #ff9800;
+        }
+        .command-status.failed {
+            background: #ffebee;
+            color: #f44336;
+        }
+        .empty-state {
+            text-align: center;
+            padding: 40px;
+            color: #999;
+        }
+        .stats-bar {
+            display: flex;
+            gap: 30px;
+            padding: 15px 0;
+        }
+        .stat-item {
+            text-align: center;
+        }
+        .stat-value {
+            font-size: 28px;
+            font-weight: 600;
+            color: #667eea;
+        }
+        .stat-label {
+            font-size: 12px;
+            color: #999;
+        }
+        .refresh-info {
+            font-size: 12px;
+            color: #999;
+            text-align: right;
+            margin-bottom: 10px;
+        }
+        .toast {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            padding: 15px 25px;
+            border-radius: 8px;
+            color: white;
+            font-size: 14px;
+            z-index: 2000;
+            animation: slideIn 0.3s ease;
+        }
+        .toast.success {
+            background: #4caf50;
+        }
+        .toast.error {
+            background: #f44336;
+        }
+        @keyframes slideIn {
+            from { transform: translateX(100%); opacity: 0; }
+            to { transform: translateX(0); opacity: 1; }
+        }
+        .loading {
+            display: inline-block;
+            width: 16px;
+            height: 16px;
+            border: 2px solid #fff;
+            border-top-color: transparent;
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+        }
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+        pre {
+            background: #f5f5f5;
+            padding: 10px;
+            border-radius: 5px;
+            overflow-x: auto;
+            font-size: 12px;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>🎯 RK3568 边缘终端 OTA 管理平台</h1>
+        <div class="status">
+            <span id="connectionStatus">连接中...</span> |
+            <span id="deviceCount">设备: 0</span> |
+            <span id="serverTime"></span>
+        </div>
+    </div>
+
+    <div class="container">
+        <!-- 统计栏 -->
+        <div class="card">
+            <div class="stats-bar">
+                <div class="stat-item">
+                    <div class="stat-value" id="totalDevices">0</div>
+                    <div class="stat-label">设备总数</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="onlineDevices" style="color: #4caf50;">0</div>
+                    <div class="stat-label">在线</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="offlineDevices" style="color: #f44336;">0</div>
+                    <div class="stat-label">离线</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 设备列表 -->
+        <div class="card">
+            <h2>📱 设备列表</h2>
+            <div class="refresh-info">自动刷新: <span id="autoRefresh">30</span>s</div>
+            <div id="deviceList" class="device-list">
+                <div class="empty-state">暂无设备连接</div>
+            </div>
+        </div>
+
+        <!-- OTA 包管理 -->
+        <div class="card">
+            <h2>📦 OTA 包管理</h2>
+            <div class="tabs">
+                <button class="tab active" data-tab="models">模型包</button>
+                <button class="tab" data-tab="configs">配置文件</button>
+                <button class="tab" data-tab="apps">应用包</button>
+            </div>
+            <div id="tab-models" class="tab-content active">
+                <div style="margin-bottom: 15px;">
+                    <input type="file" id="modelFile" accept=".rknn">
+                    <button class="btn btn-primary" onclick="uploadPackage('models')">上传模型</button>
+                </div>
+                <div id="modelList"></div>
+            </div>
+            <div id="tab-configs" class="tab-content">
+                <div style="margin-bottom: 15px;">
+                    <input type="file" id="configFile" accept=".ini,.json">
+                    <button class="btn btn-primary" onclick="uploadPackage('configs')">上传配置</button>
+                </div>
+                <div id="configList"></div>
+            </div>
+            <div id="tab-apps" class="tab-content">
+                <div style="margin-bottom: 15px;">
+                    <input type="file" id="appFile" accept=".tar.gz,.bin">
+                    <button class="btn btn-primary" onclick="uploadPackage('apps')">上传应用</button>
+                </div>
+                <div id="appList"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 设备详情 Modal -->
+    <div class="modal" id="deviceModal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="modalDeviceName">设备详情</h3>
+                <button class="modal-close" onclick="closeModal()">&times;</button>
+            </div>
+            <div class="tabs">
+                <button class="tab active" data-tab="overview">概览</button>
+                <button class="tab" data-tab="commands">命令历史</button>
+                <button class="tab" data-tab="config">配置更新</button>
+                <button class="tab" data-tab="model">模型更新</button>
+                <button class="tab" data-tab="label">标签更新</button>
+            </div>
+
+            <!-- 概览 -->
+            <div id="tab-overview" class="tab-content active">
+                <div id="deviceOverview"></div>
+            </div>
+
+            <!-- 命令历史 -->
+            <div id="tab-commands" class="tab-content">
+                <div class="command-history" id="commandHistory">
+                    <div class="empty-state">暂无命令记录</div>
+                </div>
+            </div>
+
+            <!-- 配置更新 -->
+            <div id="tab-config" class="tab-content">
+                <div class="form-group">
+                    <label>配置文件 (sensors.ini)</label>
+                    <textarea id="configContent" placeholder="粘贴新的配置内容..."></textarea>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>版本号</label>
+                        <input type="text" id="configVersion" placeholder="如: 1.0.1">
+                    </div>
+                    <div class="form-group">
+                        <label>SHA256 校验和</label>
+                        <input type="text" id="configSha256" placeholder="可选">
+                    </div>
+                </div>
+                <button class="btn btn-primary" onclick="sendConfigUpdate()">下发配置</button>
+            </div>
+
+            <!-- 模型更新 -->
+            <div id="tab-model" class="tab-content">
+                <div class="form-group">
+                    <label>模型类型</label>
+                    <select id="modelType">
+                        <option value="coco">COCO 目标检测</option>
+                        <option value="fire">火焰烟雾检测</option>
+                        <option value="ppe">安全帽检测</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>选择模型文件</label>
+                    <select id="modelSelect"></select>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>应用模式</label>
+                        <select id="modelApplyMode">
+                            <option value="hot_swap">热切换 (不中断推理)</option>
+                            <option value="restart">重启服务生效</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>版本号</label>
+                        <input type="text" id="modelVersion" placeholder="如: 2026.07.13">
+                    </div>
+                </div>
+                <button class="btn btn-primary" onclick="sendModelUpdate()">下发模型</button>
+            </div>
+
+            <!-- 标签更新 -->
+            <div id="tab-label" class="tab-content">
+                <div class="form-group">
+                    <label>模型类型</label>
+                    <select id="labelModelType" onchange="loadLabelPreview()">
+                        <option value="coco">COCO 目标检测</option>
+                        <option value="fire">火焰烟雾检测</option>
+                        <option value="ppe">安全帽检测</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>标签内容 (每行一个)</label>
+                    <textarea id="labelContent" placeholder="person&#10;car&#10;bicycle"></textarea>
+                </div>
+                <button class="btn btn-primary" onclick="sendLabelUpdate()">下发标签</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast" style="display: none;"></div>
+
+    <script>
+        // 全局变量
+        let currentDeviceId = null;
+        let devices = [];
+        let packages = { models: [], configs: [], apps: [] };
+        let refreshTimer = 30;
+        let autoRefreshInterval;
+
+        // API 基础地址
+        const API_BASE = '';
+
+        // 初始化
+        document.addEventListener('DOMContentLoaded', function() {
+            loadDevices();
+            loadPackages();
+            setupTabs();
+            startAutoRefresh();
+            updateTime();
+            setInterval(updateTime, 1000);
+        });
+
+        // 更新时钟
+        function updateTime() {
+            document.getElementById('serverTime').textContent = new Date().toLocaleString('zh-CN');
+        }
+
+        // 自动刷新
+        function startAutoRefresh() {
+            autoRefreshInterval = setInterval(() => {
+                refreshTimer--;
+                document.getElementById('autoRefresh').textContent = refreshTimer;
+                if (refreshTimer <= 0) {
+                    refreshTimer = 30;
+                    loadDevices();
+                }
+            }, 1000);
+        }
+
+        // Tab 切换
+        function setupTabs() {
+            document.querySelectorAll('.tab').forEach(tab => {
+                tab.addEventListener('click', function() {
+                    const tabId = this.dataset.tab;
+
+                    // 更新 tab 激活状态
+                    this.parentElement.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+                    this.classList.add('active');
+
+                    // 更新内容显示
+                    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+                    document.getElementById('tab-' + tabId).classList.add('active');
+                });
+            });
+        }
+
+        // Toast 提示
+        function showToast(message, type = 'success') {
+            const toast = document.getElementById('toast');
+            toast.textContent = message;
+            toast.className = 'toast ' + type;
+            toast.style.display = 'block';
+            setTimeout(() => toast.style.display = 'none', 3000);
+        }
+
+        // 加载设备列表
+        async function loadDevices() {
+            try {
+                const resp = await fetch(API_BASE + '/api/devices');
+                const data = await resp.json();
+                if (data.success) {
+                    devices = data.devices;
+                    renderDevices();
+                    updateStats();
+                }
+            } catch (e) {
+                console.error('Failed to load devices:', e);
+                document.getElementById('connectionStatus').textContent = 'API 连接失败';
+                document.getElementById('connectionStatus').style.color = '#f44336';
+            }
+        }
+
+        // 更新统计
+        function updateStats() {
+            const online = devices.filter(d => d.status === 'online').length;
+            const offline = devices.length - online;
+            document.getElementById('totalDevices').textContent = devices.length;
+            document.getElementById('onlineDevices').textContent = online;
+            document.getElementById('offlineDevices').textContent = offline;
+            document.getElementById('deviceCount').textContent = `设备: ${devices.length} | 在线: ${online}`;
+            document.getElementById('connectionStatus').textContent = '已连接';
+            document.getElementById('connectionStatus').style.color = '#fff';
+        }
+
+        // 渲染设备列表
+        function renderDevices() {
+            const container = document.getElementById('deviceList');
+
+            if (devices.length === 0) {
+                container.innerHTML = '<div class="empty-state">暂无设备连接</div>';
+                return;
+            }
+
+            container.innerHTML = devices.map(device => {
+                const status = device.status === 'online' ? '在线' : '离线';
+                const statusClass = device.status === 'online' ? 'online' : 'offline';
+                const lastSeen = device.last_seen ?
+                    new Date(device.last_seen * 1000).toLocaleString('zh-CN') : '未知';
+
+                let info = device.info || {};
+                let version = info.version || info.app_version || '未知';
+
+                return `
+                    <div class="device-card ${statusClass}" onclick="openDeviceModal('${device.device_id}')">
+                        <div class="device-name">${device.device_id}</div>
+                        <div class="device-info">
+                            <span>状态: ${status}</span>
+                            <span>版本: ${version}</span>
+                        </div>
+                        <div class="device-info">
+                            <span>最后在线: ${lastSeen}</span>
+                        </div>
+                        <div class="device-actions">
+                            <button class="btn btn-primary btn-sm" onclick="event.stopPropagation(); openDeviceModal('${device.device_id}')">管理</button>
+                            <button class="btn btn-warning btn-sm" onclick="event.stopPropagation(); sendRestart('${device.device_id}')">重启</button>
+                            <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); collectDiagnostics('${device.device_id}')">诊断</button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        // 打开设备详情 Modal
+        async function openDeviceModal(deviceId) {
+            currentDeviceId = deviceId;
+            document.getElementById('deviceModal').classList.add('active');
+            document.getElementById('modalDeviceName').textContent = deviceId;
+
+            // 重置 tab
+            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+            document.querySelector('.tab[data-tab="overview"]').classList.add('active');
+            document.getElementById('tab-overview').classList.add('active');
+
+            // 加载设备详情
+            loadDeviceOverview(deviceId);
+            loadCommandHistory(deviceId);
+            loadModelSelect();
+        }
+
+        // 关闭 Modal
+        function closeModal() {
+            document.getElementById('deviceModal').classList.remove('active');
+            currentDeviceId = null;
+        }
+
+        // 加载设备概览
+        function loadDeviceOverview(deviceId) {
+            const device = devices.find(d => d.device_id === deviceId);
+            if (!device) return;
+
+            let html = '<div style="padding: 10px;">';
+
+            html += '<h4 style="margin-bottom: 15px;">基本信息</h4>';
+            html += '<table style="width: 100%; font-size: 14px;">';
+            html += `<tr><td style="padding: 8px; color: #666;">设备ID</td><td>${device.device_id}</td></tr>`;
+            html += `<tr><td style="padding: 8px; color: #666;">状态</td><td><span class="command-status ${device.status === 'online' ? 'success' : 'failed'}">${device.status === 'online' ? '在线' : '离线'}</span></td></tr>`;
+
+            let info = device.info || {};
+            html += `<tr><td style="padding: 8px; color: #666;">应用版本</td><td>${info.version || info.app_version || '未知'}</td></tr>`;
+            html += `<tr><td style="padding: 8px; color: #666;">固件版本</td><td>${info.fw_version || '未知'}</td></tr>`;
+
+            if (device.last_status) {
+                let status = device.last_status;
+                if (status.config_hash) {
+                    html += `<tr><td style="padding: 8px; color: #666;">配置哈希</td><td style="font-family: monospace; font-size: 12px;">${status.config_hash.substring(0, 16)}...</td></tr>`;
+                }
+                if (status.uptime_sec) {
+                    html += `<tr><td style="padding: 8px; color: #666;">运行时长</td><td>${formatUptime(status.uptime_sec)}</td></tr>`;
+                }
+            }
+
+            html += '</table>';
+
+            if (device.last_status && device.last_status.models) {
+                html += '<h4 style="margin: 20px 0 15px;">模型信息</h4>';
+                html += '<table style="width: 100%; font-size: 14px;">';
+                device.last_status.models.forEach(m => {
+                    html += `<tr><td style="padding: 8px; color: #666;">${m.name}</td><td>${m.version || '未知'}</td></tr>`;
+                });
+                html += '</table>';
+            }
+
+            html += '</div>';
+            document.getElementById('deviceOverview').innerHTML = html;
+        }
+
+        // 格式化运行时长
+        function formatUptime(seconds) {
+            const days = Math.floor(seconds / 86400);
+            const hours = Math.floor((seconds % 86400) / 3600);
+            const mins = Math.floor((seconds % 3600) / 60);
+            if (days > 0) return `${days}天 ${hours}小时`;
+            if (hours > 0) return `${hours}小时 ${mins}分钟`;
+            return `${mins}分钟`;
+        }
+
+        // 加载命令历史
+        async function loadCommandHistory(deviceId) {
+            try {
+                const resp = await fetch(API_BASE + `/api/devices/${deviceId}/commands`);
+                const data = await resp.json();
+                if (data.success && data.commands.length > 0) {
+                    const html = data.commands.reverse().map(cmd => {
+                        const time = new Date(cmd.timestamp).toLocaleString('zh-CN');
+                        const statusClass = cmd.status === 'sent' ? 'pending' :
+                                           cmd.response?.success ? 'success' : 'failed';
+                        const statusText = cmd.status === 'sent' ? '已发送' :
+                                          (cmd.response?.success ? '成功' : (cmd.response ? '失败' : '待处理'));
+                        return `
+                            <div class="command-item">
+                                <span class="command-type">${cmd.cmd_type}</span>
+                                <span class="command-status ${statusClass}">${statusText}</span>
+                                <div class="command-time">${time}</div>
+                                ${cmd.payload ? `<pre style="margin-top: 5px;">${JSON.stringify(cmd.payload, null, 2)}</pre>` : ''}
+                            </div>
+                        `;
+                    }).join('');
+                    document.getElementById('commandHistory').innerHTML = html;
+                } else {
+                    document.getElementById('commandHistory').innerHTML = '<div class="empty-state">暂无命令记录</div>';
+                }
+            } catch (e) {
+                document.getElementById('commandHistory').innerHTML = '<div class="empty-state">加载失败</div>';
+            }
+        }
+
+        // 加载模型选择列表
+        function loadModelSelect() {
+            const select = document.getElementById('modelSelect');
+            select.innerHTML = packages.models.map(p =>
+                `<option value="${p.filename}">${p.filename}</option>`
+            ).join('');
+        }
+
+        // 加载 OTA 包
+        async function loadPackages() {
+            try {
+                const resp = await fetch(API_BASE + '/api/packages');
+                const data = await resp.json();
+                if (data.success) {
+                    packages.models = data.packages.filter(p => p.type === 'model');
+                    packages.configs = data.packages.filter(p => p.type === 'config');
+                    packages.apps = data.packages.filter(p => p.type === 'app');
+                    renderPackageList('models');
+                    renderPackageList('configs');
+                    renderPackageList('apps');
+                }
+            } catch (e) {
+                console.error('Failed to load packages:', e);
+            }
+        }
+
+        // 渲染包列表
+        function renderPackageList(type) {
+            const container = document.getElementById(type === 'configs' ? 'configList' : type + 'List');
+            const pkgs = packages[type];
+
+            if (pkgs.length === 0) {
+                container.innerHTML = '<div class="empty-state">暂无包文件</div>';
+                return;
+            }
+
+            container.innerHTML = pkgs.map(p => `
+                <div style="padding: 10px; background: #f8f9fa; margin-bottom: 10px; border-radius: 5px;">
+                    <div style="font-weight: 600;">${p.filename}</div>
+                    <div style="font-size: 12px; color: #666; margin-top: 5px;">
+                        大小: ${formatFileSize(p.size)} | SHA256: ${p.sha256.substring(0, 16)}...
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        // 格式化文件大小
+        function formatFileSize(bytes) {
+            if (bytes < 1024) return bytes + ' B';
+            if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+            return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+        }
+
+        // 上传包
+        async function uploadPackage(type) {
+            const inputId = type === 'models' ? 'modelFile' :
+                           type === 'configs' ? 'configFile' : 'appFile';
+            const input = document.getElementById(inputId);
+            const file = input.files[0];
+            if (!file) {
+                showToast('请选择文件', 'error');
+                return;
+            }
+
+            try {
+                const resp = await fetch(API_BASE + `/api/packages/${type}/${file.name}`, {
+                    method: 'POST',
+                    body: file
+                });
+                const data = await resp.json();
+                if (data.success) {
+                    showToast('上传成功');
+                    loadPackages();
+                    loadModelSelect();
+                    input.value = '';
+                } else {
+                    showToast('上传失败: ' + data.error, 'error');
+                }
+            } catch (e) {
+                showToast('上传失败', 'error');
+            }
+        }
+
+        // 发送命令
+        async function sendCommand(deviceId, cmdType, payload = {}) {
+            try {
+                const resp = await fetch(API_BASE + `/api/devices/${deviceId}/commands`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ cmd_type: cmdType, payload })
+                });
+                const data = await resp.json();
+                if (data.success) {
+                    showToast(`命令已发送: ${cmdType}`);
+                    loadCommandHistory(deviceId);
+                    loadDevices();
+                } else {
+                    showToast('发送失败: ' + data.error, 'error');
+                }
+            } catch (e) {
+                showToast('发送失败', 'error');
+            }
+        }
+
+        // 发送配置更新
+        async function sendConfigUpdate() {
+            if (!currentDeviceId) return;
+            const content = document.getElementById('configContent').value;
+            const version = document.getElementById('configVersion').value;
+            const sha256 = document.getElementById('configSha256').value;
+
+            if (!content) {
+                showToast('请输入配置内容', 'error');
+                return;
+            }
+
+            await sendCommand(currentDeviceId, 'config_update', {
+                content,
+                version,
+                sha256,
+                apply_mode: 'restart'
+            });
+        }
+
+        // 发送模型更新
+        async function sendModelUpdate() {
+            if (!currentDeviceId) return;
+            const modelType = document.getElementById('modelType').value;
+            const filename = document.getElementById('modelSelect').value;
+            const applyMode = document.getElementById('modelApplyMode').value;
+            const version = document.getElementById('modelVersion').value;
+
+            if (!filename) {
+                showToast('请先上传模型文件', 'error');
+                return;
+            }
+
+            await sendCommand(currentDeviceId, 'model_update', {
+                model_type: modelType,
+                filename,
+                url: `/api/packages/models/${filename}`,
+                apply_mode: applyMode,
+                manifest: { version }
+            });
+        }
+
+        // 发送标签更新
+        async function sendLabelUpdate() {
+            if (!currentDeviceId) return;
+            const modelType = document.getElementById('labelModelType').value;
+            const labelsText = document.getElementById('labelContent').value;
+
+            if (!labelsText) {
+                showToast('请输入标签内容', 'error');
+                return;
+            }
+
+            // 解析标签
+            const labels = labelsText.split('\n').filter(l => l.trim()).map((name, i) => ({
+                id: i,
+                name: name.trim()
+            }));
+
+            await sendCommand(currentDeviceId, 'label_update', {
+                model_type: modelType,
+                labels
+            });
+        }
+
+        // 重启服务
+        async function sendRestart(deviceId) {
+            if (confirm('确定要重启该设备的服务吗？')) {
+                await sendCommand(deviceId, 'restart_service');
+            }
+        }
+
+        // 重启设备
+        async function sendReboot(deviceId) {
+            if (confirm('确定要重启该设备吗？这将中断所有正在进行的任务。')) {
+                await sendCommand(deviceId, 'reboot_device');
+            }
+        }
+
+        // 收集诊断
+        async function collectDiagnostics(deviceId) {
+            await sendCommand(deviceId, 'collect_diagnostics');
+            showToast('诊断包收集请求已发送');
+        }
+
+        // 点击 Modal 背景关闭
+        document.getElementById('deviceModal').addEventListener('click', function(e) {
+            if (e.target === this) {
+                closeModal();
+            }
+        });
+
+        // ESC 关闭 Modal
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                closeModal();
+            }
+        });
+    </script>
+</body>
+</html>

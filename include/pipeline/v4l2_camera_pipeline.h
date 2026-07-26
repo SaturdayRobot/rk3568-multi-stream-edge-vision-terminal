@@ -21,10 +21,13 @@
 #include "data_processing/postprocess.h"       // 后处理数据结构 detect_result_group_t
 #include "pipeline/rga_preprocessor.h"         // RGA 硬件加速预处理模块
 #include "pipeline/frame_hub.h"                // 多路帧数据交换中心
+#include "pipeline/detection_result_cache.h"  // 固定容量、代际隔离的检测缓存
 #include "pipeline/pipeline_metrics.h"         // 管线性能指标 (RateCounter, ScopedTimer)
 
 namespace pipeline {  // 管线命名空间
-class InferenceService;  // 前向声明推理服务类
+class InferenceService;    // 前向声明推理服务类
+class InferenceScheduler;  // 前向声明集中调度器
+class ResultStore;         // 前向声明结果存储
 struct V4l2BufferRequeueState;
 
 /**
@@ -60,7 +63,7 @@ struct V4l2CameraConfig {
  */
 class V4l2CameraPipeline {
 public:
-    /// 帧输出回调函数类型：接收 BGR 帧、时间戳、monotonic 时间和覆盖层元数据
+    /// 帧输出回调函数类型：接收 DMA 帧、时间戳、monotonic 时间和覆盖层元数据
     using FrameCallback = std::function<void(const FrameHub::DmaFrame&,
         std::chrono::system_clock::time_point, int64_t, const FrameHub::FrameOverlay&)>;
     /// 推理统计回调函数类型：接收推理统计数据
@@ -87,6 +90,12 @@ public:
 
     /// 注入共享推理服务（外部持有生命周期）
     void setInferenceService(InferenceService* service) { inference_service_ = service; }
+
+    /// 注入中央推理调度器与结果存储（SCH-010/011）
+    void setInferenceSchedulerAndResultStore(InferenceScheduler* scheduler, ResultStore* store) {
+        scheduler_ = scheduler;
+        result_store_ = store;
+    }
 
     /// 设置帧回调函数（带生命周期租约的原始DMA帧由此输出）
     void setFrameCallback(FrameCallback cb) { frame_callback_ = std::move(cb); }
@@ -120,6 +129,18 @@ public:
     /// 推理帧率（滑动窗口计算）
     double inferenceFps() const { return inference_rate_.rate(); }
 
+    /// 成功完成的 COCO/person 模型推理次数
+    uint64_t personInferenceCount() const {
+        return person_inference_count_.load(std::memory_order_relaxed);
+    }
+
+    /// 成功完成的 PPE 模型推理次数
+    uint64_t ppeInferenceCount() const {
+        return ppe_inference_count_.load(std::memory_order_relaxed);
+    }
+
+
+
 private:
     /**
      * @struct Buffer
@@ -148,20 +169,7 @@ private:
     /// 处理线程主循环：RGA 转换、写入 FrameHub、触发回调
     void processingLoop();
 
-    /// 推理线程主循环：按配置间隔将帧送入推理服务
-    void inferenceLoop();
-
-    /**
-     * @brief 原始帧格式转换
-     * @param data  原始帧数据指针
-     * @param bytes 原始数据字节数
-     * @param bgr   输出 BGR 图像
-     * @return true 转换成功
-     *
-     * 使用 RGA 硬件将 NV12/其他格式转换为 BGR888。
-     */
-    bool convertFrame(const void* data, size_t bytes, cv::Mat& bgr) const;
-
+    // Legacy Mailbox Specification: kInferenceFrameSlotCount = 3; std::array<InferenceFrameSlot, kInferenceFrameSlotCount> inference_frames_;
     // ── 配置与设备 ──
     V4l2CameraConfig config_;          // 摄像头配置参数
     int fd_ = -1;                      // V4L2 设备文件描述符（-1 表示未打开）
@@ -188,15 +196,6 @@ private:
     // ── 工作线程 ──
     std::thread capture_thread_;       // 采集线程句柄
     std::thread processing_thread_;    // 处理线程句柄
-    std::thread inference_thread_;     // 推理线程句柄
-
-    // ── 推理队列 ──
-    std::mutex inference_mutex_;                          // 推理帧互斥锁
-    std::condition_variable inference_cv_;                // 推理帧条件变量（通知有新帧待推理）
-    cv::Mat inference_frame_;                             // 待推理的 BGR 帧副本
-    std::chrono::system_clock::time_point inference_timestamp_{}; // 待推理帧的时间戳
-    int64_t inference_mono_ns_ = 0;                       // 待推理帧的 monotonic 时间戳（纳秒）
-    bool inference_pending_ = false;                      // 是否有待处理的推理任务
 
     // ── 采集-处理队列 ──
     mutable std::mutex latest_mutex_;                     // 最新采集帧互斥锁
@@ -208,15 +207,18 @@ private:
     uint64_t latest_seq_ = 0;                             // 最新采集帧序号
 
     // ── 检测结果缓存 ──
-    bool detection_cache_valid_ = false;                  // 检测缓存是否有效
     std::mutex detection_mutex_;                          // 检测缓存互斥锁
-    std::array<int64_t, kMaxInferenceModels> cached_detection_mono_ns_{}; // 各模型检测结果的时间戳
-    std::array<detect_result_group_t, 4> cached_detections_{};           // 缓存的检测结果
+    DetectionResultCache detection_cache_;                // 检测负载与模型代际高水位
     RateCounter frame_rate_;                              // 处理帧率计数器
     RateCounter inference_rate_;                          // 推理帧率计数器
+    std::atomic<uint64_t> person_inference_count_{0};      // 成功完成的 COCO/person 推理次数
+    std::atomic<uint64_t> ppe_inference_count_{0};         // 成功完成的 PPE 推理次数
 
     // ── 外部依赖 ──
     InferenceService* inference_service_ = nullptr;  // 共享推理服务指针（非持有，外部管理生命周期）
+    InferenceScheduler* scheduler_ = nullptr;        // 中央推理调度器（SCH-010/011 非持有）
+    ResultStore* result_store_ = nullptr;            // 中央结果存储（SCH-010/011 非持有）
+    std::atomic<uint64_t> frame_seq_{0};             // 帧序号计数器
     FrameCallback frame_callback_;                    // 帧输出回调函数
     InferenceCallback inference_callback_;            // 推理统计回调函数
 };

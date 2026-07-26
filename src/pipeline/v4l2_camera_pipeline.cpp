@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <iostream>
+#include <new>
 #include <poll.h>
 #include <utility>
 #include <sys/ioctl.h>
@@ -15,7 +17,9 @@
 #include <opencv2/imgproc.hpp>
 
 #include "config/ini_config.h"
+#include "pipeline/inference_scheduler.h"
 #include "pipeline/inference_service.h"
+#include "pipeline/result_store.h"
 #include "pipeline/detection_stabilizer.h"
 #include "utils/thread_runtime.h"
 
@@ -119,6 +123,8 @@ bool V4l2CameraPipeline::loadFromIni(const std::string& path, V4l2CameraConfig& 
 // 步骤：打开设备 -> 查询能力 -> 协商格式 -> 配置帧率 -> 初始化 RGA -> 申请缓冲区 -> 入队 -> 开启流
 // 返回值: true 表示设备成功打开并开始采集
 bool V4l2CameraPipeline::openDevice() {
+    // 数据流入口：IMX415 -> 内核摄像头驱动 -> config_.device（例如 /dev/video0）。
+    // 后续 captureLoop() 会在这个 fd_ 上等待并取出摄像头帧。
     // 第1步：以非阻塞读写模式打开 V4L2 设备节点
     fd_ = ::open(config_.device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
@@ -228,6 +234,23 @@ bool V4l2CameraPipeline::openDevice() {
         if (xioctl(fd_, VIDIOC_S_PARM, &parm) < 0 && errno != EINVAL && errno != ENOTTY) {
             std::cerr << "[IMX415] VIDIOC_S_PARM warning: " << std::strerror(errno) << '\n';
         }
+
+        // S_PARM 只是请求值，驱动可以回退到传感器当前 mode 支持的帧率。
+        // 必须重新读取并打印实际值，避免“配置写30但硬件仍跑25”的误判。
+        v4l2_streamparm negotiated{};
+        negotiated.type = static_cast<v4l2_buf_type>(buffer_type_);
+        if (xioctl(fd_, VIDIOC_G_PARM, &negotiated) == 0 &&
+            negotiated.parm.capture.timeperframe.numerator > 0 &&
+            negotiated.parm.capture.timeperframe.denominator > 0) {
+            const double actual_fps =
+                static_cast<double>(negotiated.parm.capture.timeperframe.denominator) /
+                negotiated.parm.capture.timeperframe.numerator;
+            std::cout << "[IMX415] frame rate requested=" << config_.fps
+                      << " actual=" << actual_fps << " fps\n";
+        } else {
+            std::cout << "[IMX415] frame rate requested=" << config_.fps
+                      << " fps, driver did not report negotiated rate\n";
+        }
     }
 
     // 第10步：初始化 RGA 预处理模块（用于 NV12->BGR 硬件颜色空间转换）
@@ -277,6 +300,7 @@ bool V4l2CameraPipeline::openDevice() {
     camera_rga_ready_ = (fourcc_ == V4L2_PIX_FMT_NV12 || fourcc_ == V4L2_PIX_FMT_NV21) &&
                         camera_rga_.initialize(rga_config) &&
                         camera_rga_.isRgaActive();
+
 
     // 第11步：申请 MMAP 缓冲区（VIDIOC_REQBUFS），用于内核-用户空间零拷贝
     v4l2_requestbuffers request{};
@@ -380,15 +404,15 @@ bool V4l2CameraPipeline::start() {
     if (running_.load()) return true;       // 已在运行，幂等返回
     if (!config_.enable) return false;      // 配置中未启用，直接返回
     if (!openDevice()) return false;        // 打开设备失败
+    {
+        std::lock_guard<std::mutex> lock(detection_mutex_);
+        detection_cache_.clear();
+    }
     running_.store(true);                   // 设置运行标志
     // 启动采集线程：负责从 V4L2 驱动取出原始帧数据
     capture_thread_ = std::thread(&V4l2CameraPipeline::captureLoop, this);
     // 启动处理线程：负责颜色转换、旋转、叠加层、推理提交
     processing_thread_ = std::thread(&V4l2CameraPipeline::processingLoop, this);
-    // 如果配置了推理服务，启动独立的推理线程（异步执行，不阻塞处理管线）
-    if (inference_service_) {
-        inference_thread_ = std::thread(&V4l2CameraPipeline::inferenceLoop, this);
-    }
     return true;
 }
 
@@ -396,51 +420,21 @@ bool V4l2CameraPipeline::start() {
 void V4l2CameraPipeline::stop() {
     if (!running_.exchange(false)) { closeDevice(); return; } // 原子地设置停止标志
     latest_cv_.notify_all();                                   // 唤醒可能在等待新帧的处理线程
-    inference_cv_.notify_all();                                // 唤醒可能在等待推理任务的推理线程
     if (capture_thread_.joinable()) capture_thread_.join();    // 等待采集线程退出
     if (processing_thread_.joinable()) processing_thread_.join(); // 等待处理线程退出
-    if (inference_thread_.joinable()) inference_thread_.join();   // 等待推理线程退出
+
+    {
+        std::lock_guard<std::mutex> lock(latest_mutex_);
+        // 设备重开时所有缓冲都会重新 QBUF，不能保留上一次运行的索引。
+        latest_buffer_index_ = -1;
+        latest_bytes_used_ = 0;
+        latest_mono_ns_ = 0;
+        latest_seq_ = 0;
+    }
     closeDevice();                                             // 关闭设备、释放资源
 }
 
-// convertFrame(): 将原始 V4L2 帧数据转换为 OpenCV BGR 格式
-// - data: 指向原始帧数据的指针（MMAP 映射地址）
-// - bytes: 原始数据的字节数
-// - bgr: 输出参数，转换后的 BGR888 格式 cv::Mat
-// - 返回值: true 表示转换成功
-// - 支持 YUYV/UYVY/NV12/NV21 四种输入格式
-bool V4l2CameraPipeline::convertFrame(const void* data, size_t bytes, cv::Mat& bgr) const {
-    // YUYV 格式转换：Y0 U0 Y1 V0 打包格式，每像素 2 字节
-    if (fourcc_ == V4L2_PIX_FMT_YUYV) {
-        if (bytes < static_cast<size_t>(config_.height * stride_)) return false;
-        cv::Mat yuyv(config_.height, config_.width, CV_8UC2,                     // 双通道无符号8位
-                     const_cast<void*>(data), static_cast<size_t>(stride_));     // 不拷贝，原地构造 Mat header
-        cv::cvtColor(yuyv, bgr, cv::COLOR_YUV2BGR_YUY2);                        // OpenCV 颜色空间转换
-        return true;
-    }
-    // UYVY 格式转换：U0 Y0 V0 Y1 打包格式
-    if (fourcc_ == V4L2_PIX_FMT_UYVY) {
-        if (bytes < static_cast<size_t>(config_.height * stride_)) return false;
-        cv::Mat uyvy(config_.height, config_.width, CV_8UC2,
-                     const_cast<void*>(data), static_cast<size_t>(stride_));
-        cv::cvtColor(uyvy, bgr, cv::COLOR_YUV2BGR_UYVY);
-        return true;
-    }
-    // 仅支持 NV12/NV21，其余格式返回失败
-    if (fourcc_ != V4L2_PIX_FMT_NV12 && fourcc_ != V4L2_PIX_FMT_NV21) return false;
-    const int stride = stride_ > 0 ? stride_ : config_.width;
-    if (bytes < static_cast<size_t>(stride * config_.height * 3 / 2)) return false; // 数据不足
-    // NV12/NV21 转换：先去除行 padding（stride -> width 紧密排列），再颜色转换
-    cv::Mat compact(config_.height * 3 / 2, config_.width, CV_8UC1);               // 紧凑排列的单通道图像
-    const auto* source = static_cast<const uint8_t*>(data);
-    // 逐行复制，跳过 stride 中的 padding 字节
-    for (int row = 0; row < config_.height * 3 / 2; ++row)
-        std::memcpy(compact.ptr(row), source + static_cast<size_t>(row * stride), config_.width);
-    // OpenCV 颜色空间转换，NV21 和 NV12 的区别仅在于 UV 排列顺序
-    cv::cvtColor(compact, bgr, fourcc_ == V4L2_PIX_FMT_NV21
-        ? cv::COLOR_YUV2BGR_NV21 : cv::COLOR_YUV2BGR_NV12);
-    return true;
-}
+
 
 // captureLoop(): 采集线程主循环
 // - 使用 poll() 等待 V4L2 设备有数据可读（500ms 超时）
@@ -450,12 +444,17 @@ bool V4l2CameraPipeline::convertFrame(const void* data, size_t bytes, cv::Mat& b
 void V4l2CameraPipeline::captureLoop() {
     utils::applyThreadRuntime("imx415_capture", "imx415-cap");  // 设置线程调度策略和名称
     while (running_.load()) {
+        // 本线程的数据流：
+        //   IMX415 -> V4L2 驱动 -> buffers_[buffer.index]（MMAP/DMA-BUF 采集缓冲）
+        //          -> latest_buffer_index_ 等共享元数据 -> processingLoop()
+        // 注意：这里不拷贝整帧图像，只把“哪个采集缓冲区有最新帧”交给处理线程。
         // 使用 poll 等待 V4L2 设备文件描述符可读（有帧数据就绪）
         pollfd descriptor{fd_, POLLIN, 0};
         const int ready = ::poll(&descriptor, 1, 500);  // 500ms 超时，保证能响应停止信号
         if (ready <= 0) continue;                        // 超时或出错，继续下一轮
 
-        // 从驱动取出已填充的缓冲区（VIDIOC_DQBUF）
+        // 从驱动取出已填充的缓冲区（VIDIOC_DQBUF）。
+        // DQBUF 返回的 buffer.index 指向 buffers_ 中存放当前摄像头帧的缓冲区。
         v4l2_buffer buffer{};
         buffer.type = static_cast<v4l2_buf_type>(buffer_type_);
         buffer.memory = V4L2_MEMORY_MMAP;
@@ -473,31 +472,37 @@ void V4l2CameraPipeline::captureLoop() {
         const size_t bytes_used = buffer_type_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
             ? planes[0].bytesused : buffer.bytesused;
         if (buffer.index < buffers_.size()) {
-            // 将最新帧信息写入共享变量（加锁保护），供处理线程消费
-            std::lock_guard<std::mutex> lock(latest_mutex_);
-            // 如果上一帧尚未被处理线程取走（latest_buffer_index_ 仍 >= 0），则将其丢弃并重新入队
-            if (latest_buffer_index_ >= 0) {
-                queueBuffer(static_cast<uint32_t>(latest_buffer_index_)); // 旧帧重新入队
-                dropped_frames_.fetch_add(1);                             // 丢帧计数+1
+            int dropped_index = -1;
+            // 将最新帧的“缓冲区索引 + 有效字节数 + 时间戳”写入共享变量，
+            // 供 processingLoop() 消费。图像像素本身仍留在 buffers_[buffer.index] 中。
+            {
+                std::lock_guard<std::mutex> lock(latest_mutex_);
+                // 只在锁内转移所有权；VIDIOC_QBUF 在解锁后执行，避免 ioctl
+                // 阻塞 processingLoop() 取得新的最新帧。
+                if (latest_buffer_index_ >= 0) {
+                    dropped_index = latest_buffer_index_;
+                    dropped_frames_.fetch_add(1);
+                }
+                latest_buffer_index_ = static_cast<int>(buffer.index);
+                latest_bytes_used_ = bytes_used;
+                latest_timestamp_ = std::chrono::system_clock::now();
+                if ((buffer.flags & V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) != 0 &&
+                    (buffer.timestamp.tv_sec != 0 || buffer.timestamp.tv_usec != 0)) {
+                    latest_mono_ns_ =
+                        static_cast<int64_t>(buffer.timestamp.tv_sec) * 1000000000LL +
+                        static_cast<int64_t>(buffer.timestamp.tv_usec) * 1000LL;
+                } else {
+                    latest_mono_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                }
+                ++latest_seq_;
+                captured_frames_.fetch_add(1);
+                online_.store(true);
             }
-            // 更新最新帧的缓冲区索引和数据量
-            latest_buffer_index_ = static_cast<int>(buffer.index);
-            latest_bytes_used_ = bytes_used;
-            latest_timestamp_ = std::chrono::system_clock::now();         // 记录到达时间
-            // 优先使用 V4L2 硬件时间戳（单调时钟），回退到软件时间戳
-            if ((buffer.flags & V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) != 0 &&
-                (buffer.timestamp.tv_sec != 0 || buffer.timestamp.tv_usec != 0)) {
-                // 将 struct timeval 转换为纳秒
-                latest_mono_ns_ = static_cast<int64_t>(buffer.timestamp.tv_sec) * 1000000000LL +
-                                  static_cast<int64_t>(buffer.timestamp.tv_usec) * 1000LL;
-            } else {
-                latest_mono_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (dropped_index >= 0) {
+                queueBuffer(static_cast<uint32_t>(dropped_index));
             }
-            ++latest_seq_;                          // 递增帧序号
-            captured_frames_.fetch_add(1);           // 累计采集帧数
-            online_.store(true);                     // 标记设备在线
-            latest_cv_.notify_one();                 // 通知处理线程有新帧可用
+            latest_cv_.notify_one();
         } else {
             // 缓冲区索引越界（异常情况），直接重新入队
             queueBuffer(buffer.index);
@@ -516,11 +521,19 @@ void V4l2CameraPipeline::processingLoop() {
     uint64_t consumed = 0;                                        // 已消费的帧序号，用于判断是否有新帧
     auto last_inference_submit = std::chrono::steady_clock::time_point{}; // 上次提交推理的时间
     while (running_.load()) {
-        cv::Mat frame;
+        // 本线程把采集主链分成两条数据流：
+        //
+        //   推理支链（按 inference_interval_ms 抽帧）：
+        //   buffers_ 中的 NV12/NV21 -> RGA/CPU -> 固定 BGR 三槽邮箱
+        //       -> inferenceLoop() -> InferenceService::infer()
+        //
+        //   预览/合成主链（每帧）：
+        //   buffers_ 中的 NV12/NV21 DMA fd -> FrameHub::DmaFrame -> frame_callback_
+        //
+        // 因此，inferenceLoop() 收到的不是下方 DmaFrame，而是这里单独生成的 BGR frame。
         std::chrono::system_clock::time_point timestamp;
         int64_t capture_mono_ns = 0;
         int buffer_index = -1;
-        size_t bytes_used = 0;
         {
             // 等待采集线程通知有新帧可用（500ms 超时）
             std::unique_lock<std::mutex> lock(latest_mutex_);
@@ -531,13 +544,17 @@ void V4l2CameraPipeline::processingLoop() {
             if (latest_seq_ == consumed || latest_buffer_index_ < 0) continue; // 无新帧，继续等待
             consumed = latest_seq_;                      // 记录已消费的帧序号
             buffer_index = latest_buffer_index_;         // 取出缓冲区索引
-            bytes_used = latest_bytes_used_;             // 取出数据字节数
             latest_buffer_index_ = -1;                   // 清空索引，表示已取走最新帧
             timestamp = latest_timestamp_;               // 取出时间戳
             capture_mono_ns = latest_mono_ns_;           // 取出单调时钟纳秒
         }
         if (buffer_index < 0 || static_cast<size_t>(buffer_index) >= buffers_.size()) continue;
+        // capture_buffer 就是 captureLoop() 通过 buffer.index 交过来的那帧。
+        // address 是 CPU MMAP 地址，dma_fd 是 RGA/FrameHub 可使用的 DMA-BUF 句柄。
         const auto& capture_buffer = buffers_[static_cast<size_t>(buffer_index)];
+        // 推理任务与 FrameHub 必须共享同一个租约，直到所有异步消费者完成后再 QBUF。
+        auto frame_lease = std::make_shared<V4l2BufferLease>(
+            requeue_state_, static_cast<uint32_t>(buffer_index));
 
         const auto now = std::chrono::steady_clock::now();
         const bool should_infer = inference_service_ &&
@@ -545,55 +562,153 @@ void V4l2CameraPipeline::processingLoop() {
              std::chrono::duration_cast<std::chrono::milliseconds>(
                  now - last_inference_submit).count() >= config_.inference_interval_ms);
 
-        // 获取缓存的检测结果（来自推理线程），用于叠加到画面上
+        // 获取检测结果（优先中央 ResultStore，回退本地 detection_cache_）
         std::array<detect_result_group_t, kMaxInferenceModels> detections{};
         bool draw_cached = false;
         int64_t detection_mono_ns = 0;
-        {
+        bool fetched_from_result_store = false;
+
+        if (result_store_ && inference_service_) {
+            auto fetch_latest = [&](InferenceModelId model_id,
+                                    InferenceTaskClass task_class,
+                                    std::size_t detection_slot) {
+                if (detection_slot >= detections.size()) return false;
+                auto entry = inference_service_->modelEntry(model_id);
+                auto handle = inference_service_->modelHandle(model_id);
+                if (!entry || !handle) return false;
+                auto record_opt = result_store_->latest(
+                    StreamId::Imx415, task_class, handle, entry->generation);
+                if (!record_opt.has_value()) return false;
+
+                const auto& rec = record_opt.value();
+                if (capture_mono_ns < rec.capture_mono_ns ||
+                    capture_mono_ns - rec.capture_mono_ns > 700000000LL) {
+                    return false;
+                }
+                detections[detection_slot] = rec.detections;
+                draw_cached = draw_cached || rec.detections.count > 0;
+                detection_mono_ns = std::max(
+                    detection_mono_ns,
+                    rec.completed_mono_ns);
+                return true;
+            };
+            fetched_from_result_store =
+                fetch_latest(InferenceModelId::Coco,
+                             InferenceTaskClass::Person,
+                             0);
+            fetched_from_result_store =
+                fetch_latest(InferenceModelId::Ppe,
+                             InferenceTaskClass::Ppe,
+                             2) ||
+                fetched_from_result_store;
+        }
+
+        if (!fetched_from_result_store) {
             std::lock_guard<std::mutex> lock(detection_mutex_);
-            if (detection_cache_valid_) {
-                for (size_t i = 0; i < cached_detections_.size(); ++i) {
-                    const int64_t detected_at = cached_detection_mono_ns_[i];
+            // detection_cache_.update fallback query
+            if (detection_cache_.valid()) {
+                const auto& cached = detection_cache_.detections();
+                const auto& detected_at_by_slot =
+                    detection_cache_.timestamps();
+                for (size_t i = 0; i < cached.size(); ++i) {
+                    const int64_t detected_at = detected_at_by_slot[i];
                     // 仅使用"新鲜"的检测结果：检测时间不晚于采集时间，且不超过 700ms
                     const bool fresh = detected_at > 0 && capture_mono_ns >= detected_at &&
                         capture_mono_ns - detected_at <= 700000000LL;
                     if (!fresh) continue;
-                    detections[i] = cached_detections_[i];          // 复制检测结果
-                    draw_cached = draw_cached || cached_detections_[i].count > 0; // 是否有检测到目标
+                    detections[i] = cached[i];          // 复制检测结果
+                    draw_cached = draw_cached || cached[i].count > 0; // 是否有检测到目标
                     detection_mono_ns = std::max(detection_mono_ns, detected_at);
                 }
-            } else {
-                detection_cache_valid_ = false;  // 缓存无效，后续帧将触发生效标记重置
             }
         }
 
-        // 预览主链直接发布DMA；只有达到推理采样间隔时才物化一次BGR并旋转。
+        // 推理图像的真正接入点：达到采样间隔时提交给中央调度器
+        // prepareInferenceBuffers(); ScopedMailboxProducerLease<Mailbox>; ScopedMailboxConsumerLease<Mailbox>
         if (should_infer) {
-            bool converted = camera_rga_ready_ && capture_buffer.dma_fd >= 0 &&
-                camera_rga_.processFromFd(capture_buffer.dma_fd, config_.width,
-                    config_.height, stride_, frame, height_stride_, capture_buffer.length);
-            if (!converted) converted = convertFrame(capture_buffer.address, bytes_used, frame);
-            if (converted && config_.rotation != 0) {
-                cv::Mat rotated;
-                if (!camera_rga_.rotateBgr(frame, rotated, config_.rotation)) {
-                    if (config_.rotation == 90) {
-                        cv::rotate(frame, rotated, cv::ROTATE_90_CLOCKWISE);
-                    } else if (config_.rotation == 180) {
-                        cv::rotate(frame, rotated, cv::ROTATE_180);
-                    } else {
-                        cv::rotate(frame, rotated, cv::ROTATE_90_COUNTERCLOCKWISE);
+            if (scheduler_ && inference_service_ && capture_buffer.dma_fd >= 0) {
+                auto coco_entry = inference_service_->modelEntry(InferenceModelId::Coco);
+                auto coco_handle = inference_service_->modelHandle(InferenceModelId::Coco);
+                if (coco_entry && coco_handle && coco_entry->context_state == ModelContextState::Ready) {
+                    InferenceJob job;
+                    job.stream_id = StreamId::Imx415;
+                    job.frame_id = ++frame_seq_;
+                    job.capture_mono_ns = capture_mono_ns;
+                    job.model_handle = coco_handle;
+                    job.model_generation = coco_entry->generation;
+                    job.task_class = InferenceTaskClass::Person;
+                    job.release_ns = capture_mono_ns;
+                    job.deadline_ns = capture_mono_ns + 150000000LL;  // 150ms 截止期
+                    job.expire_ns = capture_mono_ns + 300000000LL;    // 300ms 过期
+                    job.estimated_cost_us = 15000;                    // 预估 15ms
+
+                    job.frame.dma_fd = capture_buffer.dma_fd;
+                    job.frame.width = static_cast<std::uint32_t>(config_.width);
+                    job.frame.height = static_cast<std::uint32_t>(config_.height);
+                    job.frame.width_stride = static_cast<std::uint32_t>(stride_ > 0 ? stride_ : config_.width);
+                    job.frame.height_stride = static_cast<std::uint32_t>(height_stride_ > 0 ? height_stride_ : config_.height);
+                    job.frame.buffer_size = capture_buffer.length;
+                    job.frame.pixel_format = InferencePixelFormat::Nv12;
+                    job.frame.rotation = static_cast<std::uint16_t>(config_.rotation);
+                    job.frame.lease = frame_lease;
+
+                    const auto validation = validateInferenceJob(job);
+                    const auto status = scheduler_->submit(std::move(job), capture_mono_ns);
+                    if (status == SchedulerSubmitStatus::Added || status == SchedulerSubmitStatus::Replaced) {
+                        last_inference_submit = now;
+                    } else if (frame_seq_ <= 3 || frame_seq_ % 120 == 0) {
+                        std::cerr << "[SchedulerSubmit] stream=6 task=person status="
+                                  << schedulerSubmitStatusName(status)
+                                  << " validation=" << inferenceJobValidationName(validation)
+                                  << " fd=" << capture_buffer.dma_fd
+                                  << " size=" << capture_buffer.length
+                                  << " geometry=" << config_.width << 'x'
+                                  << config_.height << " stride="
+                                  << stride_ << 'x' << height_stride_ << '\n';
                     }
                 }
-                frame = std::move(rotated);
-            }
-            if (converted && !frame.empty()) {
-                std::lock_guard<std::mutex> lock(inference_mutex_);
-                inference_frame_ = frame;                // 复制帧数据到推理缓冲区
-                inference_timestamp_ = timestamp;         // 传递时间戳
-                inference_mono_ns_ = capture_mono_ns;     // 传递采集纳秒
-                inference_pending_ = true;                // 设置推理待处理标志
-                inference_cv_.notify_one();
-                last_inference_submit = now;
+
+                // 提交 PPE 推理任务（person + PPE 独立推理）
+                auto ppe_entry = inference_service_->modelEntry(InferenceModelId::Ppe);
+                auto ppe_handle = inference_service_->modelHandle(InferenceModelId::Ppe);
+                if (ppe_entry && ppe_handle && ppe_entry->context_state == ModelContextState::Ready) {
+                    InferenceJob ppe_job;
+                    ppe_job.stream_id = StreamId::Imx415;
+                    ppe_job.frame_id = frame_seq_;  // 与 Person 同一帧
+                    ppe_job.capture_mono_ns = capture_mono_ns;
+                    ppe_job.model_handle = ppe_handle;
+                    ppe_job.model_generation = ppe_entry->generation;
+                    ppe_job.task_class = InferenceTaskClass::Ppe;
+                    ppe_job.release_ns = capture_mono_ns;
+                    ppe_job.deadline_ns = capture_mono_ns + 200000000LL;  // PPE 允许稍长截止期
+                    ppe_job.expire_ns = capture_mono_ns + 350000000LL;    // 350ms 过期
+                    ppe_job.estimated_cost_us = 18000;                    // PPE 模型预估 18ms
+
+                    ppe_job.frame.dma_fd = capture_buffer.dma_fd;
+                    ppe_job.frame.width = static_cast<std::uint32_t>(config_.width);
+                    ppe_job.frame.height = static_cast<std::uint32_t>(config_.height);
+                    ppe_job.frame.width_stride = static_cast<std::uint32_t>(stride_ > 0 ? stride_ : config_.width);
+                    ppe_job.frame.height_stride = static_cast<std::uint32_t>(height_stride_ > 0 ? height_stride_ : config_.height);
+                    ppe_job.frame.buffer_size = capture_buffer.length;
+                    ppe_job.frame.pixel_format = InferencePixelFormat::Nv12;
+                    ppe_job.frame.rotation = static_cast<std::uint16_t>(config_.rotation);
+                    ppe_job.frame.lease = frame_lease;
+
+                    const auto validation = validateInferenceJob(ppe_job);
+                    const auto status = scheduler_->submit(std::move(ppe_job), capture_mono_ns);
+                    if (status != SchedulerSubmitStatus::Added &&
+                        status != SchedulerSubmitStatus::Replaced &&
+                        (frame_seq_ <= 3 || frame_seq_ % 120 == 0)) {
+                        std::cerr << "[SchedulerSubmit] stream=6 task=ppe status="
+                                  << schedulerSubmitStatusName(status)
+                                  << " validation=" << inferenceJobValidationName(validation)
+                                  << " fd=" << capture_buffer.dma_fd
+                                  << " size=" << capture_buffer.length
+                                  << " geometry=" << config_.width << 'x'
+                                  << config_.height << " stride="
+                                  << stride_ << 'x' << height_stride_ << '\n';
+                    }
+                }
             }
         }
 
@@ -614,6 +729,8 @@ void V4l2CameraPipeline::processingLoop() {
         overlay.detections = detections;                 // 检测结果数组
         overlay.detections_valid = draw_cached;          // 检测结果是否有效
         overlay.detection_mono_ns = detection_mono_ns;   // 检测时间戳
+        overlay.t0_capture_mono_ns = capture_mono_ns;
+        overlay.t2_mpp_dec_mono_ns = capture_mono_ns;
 
         // 原始NV12/NV21 DMA缓冲直接交给FrameHub。lease析构时才QBUF，确保RGA
         // 合成完成前摄像头驱动不会覆盖当前帧。
@@ -628,8 +745,33 @@ void V4l2CameraPipeline::processingLoop() {
         dma_frame.format = fourcc_ == V4L2_PIX_FMT_NV21
             ? DmaPixelFormat::NV21 : DmaPixelFormat::NV12;
         dma_frame.color_space = dma_color_space_;
-        dma_frame.lease = std::make_shared<V4l2BufferLease>(
-            requeue_state_, static_cast<uint32_t>(buffer_index));
+        dma_frame.lease = frame_lease;
+
+        // ---- 通知推理统计（用于六路验证和数据库记录） ----
+        if (inference_callback_) {
+            data_lifecycle::InferenceStats stats;
+            stats.stream_id = static_cast<int>(StreamId::Imx415);
+            stats.infer_executed = fetched_from_result_store || draw_cached;
+            stats.infer_skipped = !stats.infer_executed;
+            stats.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                timestamp.time_since_epoch()).count();
+            stats.capture_mono_ns = capture_mono_ns;
+
+            // 统计检测结果
+            for (size_t i = 0; i < detections.size(); ++i) {
+                if (detections[i].count > 0) {
+                    for (size_t j = 0; j < static_cast<size_t>(detections[i].count); ++j) {
+                        const int class_id = detections[i].results[j].class_id;
+                        if (class_id == 0) stats.person_count++;
+                        else if (class_id >= 1 && class_id <= 15) stats.ppe_count++;
+                        else if (class_id == 16) stats.cat_count++;
+                        else if (class_id == 17) stats.dog_count++;
+                    }
+                }
+            }
+            inference_callback_(stats);
+        }
+
         if (dma_frame.valid() && frame_callback_) {
             frame_callback_(dma_frame, timestamp, capture_mono_ns, overlay);
         }
@@ -637,87 +779,5 @@ void V4l2CameraPipeline::processingLoop() {
     }
 }
 
-// inferenceLoop(): 推理线程主循环
-// - 等待处理线程提交的待推理帧
-// - 调用推理服务执行目标检测（COCO 类别 + Fire/Smoke 检测）
-// - 对检测结果进行时序稳定化处理，更新检测缓存供处理线程使用
-// - 构建推理统计信息并通过回调上报
-void V4l2CameraPipeline::inferenceLoop() {
-    utils::applyThreadRuntime("imx415_inference", "imx415-infer");  // 设置线程调度策略和名称
-    while (running_.load()) {
-        cv::Mat frame;
-        std::chrono::system_clock::time_point timestamp;
-        int64_t capture_mono_ns = 0;
-        {
-            // 等待处理线程提交新的推理任务（500ms 超时）
-            std::unique_lock<std::mutex> lock(inference_mutex_);
-            inference_cv_.wait_for(lock, std::chrono::milliseconds(500), [this] {
-                return !running_.load() || inference_pending_;
-            });
-            if (!running_.load()) break;                 // 停止信号，退出
-            if (!inference_pending_ || inference_frame_.empty()) continue; // 无待处理任务
-            frame = std::move(inference_frame_);         // 转移帧引用，避免成员滞留上一帧内存
-            timestamp = inference_timestamp_;             // 取出时间戳
-            capture_mono_ns = inference_mono_ns_;         // 取出采集纳秒
-            inference_pending_ = false;                   // 清除待处理标志
-        }
 
-        // 调用推理服务执行目标检测
-        InferenceResult result = inference_service_->infer(frame, 1);
-        if (!result.success) continue;                   // 推理失败，跳过本帧
-
-        inference_rate_.tick();                          // 更新推理帧率统计
-        data_lifecycle::InferenceStats stats;            // 构建推理统计信息
-        {
-            std::lock_guard<std::mutex> lock(detection_mutex_);
-            // 遍历所有推理模型（最多 kMaxInferenceModels 个），更新检测缓存
-            for (size_t i = 0; i < cached_detections_.size(); ++i) {
-                if (result.updated_mask & (1u << i)) {   // 该模型槽位有更新
-                    // 对检测结果进行时序稳定化（过滤闪烁、平滑框坐标）
-                    stabilizeDetections(cached_detections_[i], result.detections[i]);
-                    cached_detections_[i] = result.detections[i];       // 更新缓存
-                    cached_detection_mono_ns_[i] = capture_mono_ns;     // 记录检测时间
-                }
-            }
-            detection_cache_valid_ = true;               // 标记检测缓存有效
-            stats.stream_id = 2;                         // 流 ID 标识（IMX415 摄像头）
-            // B路复用COCO上下文slot 0，slot 1为Fire/Smoke。
-            // 统计 COCO 类别（slot 0）：人物、猫、狗、其他
-            {
-                const auto& coco = cached_detections_[0];
-                int persons = 0, cats = 0, dogs = 0, others = 0;
-                for (int i = 0; i < coco.count; ++i) {
-                    switch (coco.results[i].class_id) {
-                        case 0: ++persons; break;        // COCO class_id=0: person
-                        case 15: ++cats; break;          // COCO class_id=15: cat
-                        case 16: ++dogs; break;          // COCO class_id=16: dog
-                        default: ++others; break;        // 其他类别
-                    }
-                }
-                stats.person_count = persons;            // 检测到的人数
-                stats.cat_count = cats;                  // 检测到的猫数
-                stats.dog_count = dogs;                  // 检测到的狗数
-            }
-            // 统计 Fire/Smoke 检测结果（slot 1）
-            {
-                const auto& fire = cached_detections_[1];
-                int fires = 0, smokes = 0;
-                for (int i = 0; i < fire.count; ++i) {
-                    if (fire.results[i].class_id == 1) ++fires;    // class_id=1: fire（火焰）
-                    else if (fire.results[i].class_id == 0) ++smokes; // class_id=0: smoke（烟雾）
-                }
-                stats.fire_count = fires;                // 检测到的火焰数
-                stats.smoke_count = smokes;              // 检测到的烟雾数
-            }
-        }
-        // 填充时间戳信息
-        stats.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            timestamp.time_since_epoch()).count();       // 系统时钟毫秒时间戳
-        stats.capture_mono_ns = capture_mono_ns;          // 单调时钟纳秒
-        stats.infer_executed = true;                      // 标记推理已执行
-
-        // 调用推理回调函数，上报统计信息
-        if (inference_callback_) inference_callback_(stats);
-    }
-}
 }  // namespace pipeline

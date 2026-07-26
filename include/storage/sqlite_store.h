@@ -1,12 +1,14 @@
 #pragma once
 
 #include <atomic>      // 原子变量，用于运行时统计的无锁计数
+#include <cstddef>     // std::size_t
 #include <cstdint>     // 定宽整数类型（int64_t, uint64_t 等）
 #include <mutex>       // 互斥锁，保护数据库句柄和写缓冲区
 #include <string>      // 标准字符串
 #include <vector>      // 动态数组，用于批量写入缓冲和待上传 ID 列表
 
 #include "config/ini_config.h"  // INI 配置文件解析器
+#include "storage/bounded_write_queue.hpp"
 
 // P2-3 修复：前置声明 sqlite3，避免使用 void* 的类型不安全
 // 实际定义在 <sqlite3.h> 中，仅在 .cpp 中引入，减少头文件依赖
@@ -33,6 +35,9 @@ struct StorageConfig {
     // --- 批量写入策略（用于提升本地入库吞吐） ---
     int write_batch_size = 50;                         // 触发批量写入的最小缓冲条数（达到此值强制刷盘）
     int write_flush_ms = 1000;                         // 批量写入的最大等待间隔（毫秒），超时也触发刷盘
+    int write_queue_capacity = 256;                    // 内存待写记录总数硬上限
+    int write_queue_max_kb = 4096;                     // 内存待写 type+payload 总字节硬上限
+    int write_record_max_kb = 256;                     // 单条记录最大 type+payload 字节数
     bool flush_before_fetch = false;                   // 拉取待上传记录前是否强制将缓冲刷入数据库
     bool flush_before_mark = false;                    // 回写上传状态（markUploaded/markFailed/markDead）前是否强制刷盘
     int mark_update_chunk_size = 64;                   // 批量回写上传状态时的分块大小（每次 UPDATE 处理的 ID 数量）
@@ -155,7 +160,12 @@ public:
     struct RuntimeStats {
         std::int64_t last_flush_us = 0;    // 最近一次批量写入耗时（微秒）
         std::uint64_t flush_count = 0;     // 累计批量写入次数
+        std::uint64_t flush_failures = 0;  // 累计批量写入失败次数
         std::uint64_t mark_count = 0;      // 累计标记操作条数
+        std::uint64_t queued_writes = 0;   // 当前内存待写记录数（含重试批次）
+        std::uint64_t queued_write_bytes = 0; // 当前内存待写逻辑字节数
+        std::uint64_t rejected_writes = 0; // 因容量、单项上限或关闭清理丢弃的记录数
+        std::uint64_t rejected_write_bytes = 0; // 被拒绝记录的逻辑字节数
     };
 
     // 查询当前未上传记录的数量
@@ -170,6 +180,10 @@ public:
     bool enabled() const { return config_.enable; }
 
 private:
+    static constexpr std::size_t kMaxBufferedWrites = 512;
+    static constexpr int kMaxWriteQueueKb = 64 * 1024;
+    static constexpr int kMaxWriteRecordKb = 1024;
+
     // PendingWrite 结构体 —— 批量缓冲写入项
     // 暂存于内存中的待写入记录，积累到一定量后批量写入 SQLite
     struct PendingWrite {
@@ -226,13 +240,15 @@ private:
     sqlite3* db_ = nullptr;              // SQLite 数据库连接句柄（P2-3 修复：使用前置声明类型，替代 void*）
     std::string current_day_;            // 当前已打开数据库对应的日期（YYYYMMDD 格式），用于判断是否需要切库
     std::mutex db_mutex_;                // 数据库互斥锁：保护 db_ 句柄和所有 SQLite API 调用（fetch/mark/close）
-    std::mutex write_buf_mutex_;         // 写缓冲互斥锁：保护 pending_writes_（与 db_mutex_ 分离，避免传感器写入被上传阻塞）
+    mutable std::mutex write_buf_mutex_; // 保护固定待写池及其容量统计
 
-    std::vector<PendingWrite> pending_writes_; // 批量写缓冲区：暂存待写入的推理统计和原始记录
+    BoundedWriteQueue<PendingWrite, kMaxBufferedWrites> write_queue_;
     std::int64_t last_flush_ms_ = 0;          // 最近一次刷盘的时间（毫秒），用于判断时间阈值
 
+    std::atomic<bool> accepting_writes_{false};       // close 边界阻止新记录进入
     std::atomic<std::int64_t> last_flush_us_{0};     // 最近一次刷盘耗时（微秒），原子变量，线程安全读取
     std::atomic<std::uint64_t> flush_count_{0};      // 累计刷盘次数，原子变量
+    std::atomic<std::uint64_t> flush_failures_{0};   // 累计刷盘失败次数
     std::atomic<std::uint64_t> mark_count_{0};       // 累计标记操作条数，原子变量
 };
 

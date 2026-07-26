@@ -26,6 +26,8 @@
 #include "im2d.h"              // RGA 2D 图像处理高级 API
 #include "RgaUtils.h"          // RGA 工具函数
 
+#include <opencv2/imgproc.hpp> // OpenCV 图像处理（CPU 回退路径）
+
 namespace pipeline {
 namespace {
 
@@ -102,7 +104,7 @@ void reportRgaResult(bool success) {
 }
 }  // namespace pipeline
 
-#include <opencv2/imgproc.hpp> // OpenCV 图像处理（CPU 回退路径）
+
 
 namespace pipeline {
 
@@ -319,7 +321,9 @@ bool RgaPreprocessor::processFdToFdLetterbox(
         int dst_stride, int dst_height_stride, size_t dst_buffer_size,
         int resized_width, int resized_height, int offset_x, int offset_y,
         bool clear_padding,
-        uint8_t padding_value) {
+        uint8_t padding_value,
+        int rotation,
+        RgaColorSpace color_space) {
     if (!initialized_ || !rga_available_ || src_fd < 0 || dst_fd < 0) {
         return false;
     }
@@ -327,7 +331,8 @@ bool RgaPreprocessor::processFdToFdLetterbox(
         src_fd, src_width, src_height, src_stride, src_height_stride, src_buffer_size,
         src_format,
         dst_fd, dst_width, dst_height, dst_stride, dst_height_stride, dst_buffer_size,
-        resized_width, resized_height, offset_x, offset_y, clear_padding, padding_value);
+        resized_width, resized_height, offset_x, offset_y, clear_padding, padding_value,
+        rotation, color_space);
 }
 
 // ============================================================================
@@ -760,14 +765,18 @@ bool RgaPreprocessor::processRgaFdToFdLetterbox(
         int dst_stride, int dst_height_stride, size_t dst_buffer_size,
         int resized_width, int resized_height, int offset_x, int offset_y,
         bool clear_padding,
-        uint8_t padding_value) {
+        uint8_t padding_value,
+        int rotation,
+        RgaColorSpace color_space) {
     if (!rgaRuntimeHealthy()) return false;
-    if ((src_format != RgaPixelFormat::NV12 && src_format != RgaPixelFormat::NV16) ||
+    if ((src_format != RgaPixelFormat::NV12 && src_format != RgaPixelFormat::NV21 &&
+         src_format != RgaPixelFormat::NV16) ||
         config_.dst_format != RgaPixelFormat::RGB888 ||
         dst_width != config_.target_width || dst_height != config_.target_height ||
         src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0 ||
         resized_width <= 0 || resized_height <= 0 || offset_x < 0 || offset_y < 0 ||
-        offset_x + resized_width > dst_width || offset_y + resized_height > dst_height) {
+        offset_x + resized_width > dst_width || offset_y + resized_height > dst_height ||
+        (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270)) {
         return false;
     }
 
@@ -817,12 +826,14 @@ bool RgaPreprocessor::processRgaFdToFdLetterbox(
     rga_buffer_t rga_src = wrapbuffer_handle(
         src_handle, src_width, src_height,
         src_format == RgaPixelFormat::NV16
-            ? RK_FORMAT_YCbCr_422_SP : RK_FORMAT_YCbCr_420_SP,
+            ? RK_FORMAT_YCbCr_422_SP
+            : src_format == RgaPixelFormat::NV21
+                ? RK_FORMAT_YCrCb_420_SP : RK_FORMAT_YCbCr_420_SP,
         source_wstride, source_hstride);
     rga_buffer_t rga_dst = wrapbuffer_handle(
         dst_handle, dst_width, dst_height, RK_FORMAT_RGB_888,
         target_wstride, target_hstride);
-    rga_src.color_space_mode = toRgaFullColorSpace(config_.color_space);
+    rga_src.color_space_mode = toRgaFullColorSpace(color_space);
     rga_dst.color_space_mode = IM_RGB_FULL;
 
     const im_rect full_target{0, 0, dst_width, dst_height};
@@ -835,12 +846,13 @@ bool RgaPreprocessor::processRgaFdToFdLetterbox(
     if (status == IM_STATUS_SUCCESS) {
         const im_rect source_rect{0, 0, src_width, src_height};
         const im_rect target_rect{offset_x, offset_y, resized_width, resized_height};
-        status = imcheck(rga_src, rga_dst, source_rect, target_rect);
-        if (status == IM_STATUS_NOERROR) {
-            // IM_SYNC guarantees that the source DMA-BUF can be released on return.
-            status = improcess(
-                rga_src, rga_dst, {}, source_rect, target_rect, {}, IM_SYNC);
-        }
+        int usage = IM_SYNC;
+        if (rotation == 90) usage |= IM_HAL_TRANSFORM_ROT_90;
+        else if (rotation == 180) usage |= IM_HAL_TRANSFORM_ROT_180;
+        else if (rotation == 270) usage |= IM_HAL_TRANSFORM_ROT_270;
+        // IM_SYNC guarantees that the source DMA-BUF can be released on return.
+        status = improcess(
+            rga_src, rga_dst, {}, source_rect, target_rect, {}, usage);
     }
 
     releasebuffer_handle(dst_handle);
@@ -858,10 +870,12 @@ bool RgaPreprocessor::processRgaFdToFdLetterbox(
 }
 
 bool RgaPreprocessor::composeDmaToFdNv12(
-        const std::vector<RgaDmaComposeTask>& tasks,
+        const RgaDmaComposeTaskArray& tasks,
+        size_t task_count,
         int dst_fd, int dst_width, int dst_height,
         int dst_stride, int dst_height_stride, size_t dst_buffer_size) {
-    if (!initialized_ || !rga_available_ || !rgaRuntimeHealthy() || tasks.empty() ||
+    if (!initialized_ || !rga_available_ || !rgaRuntimeHealthy() ||
+        task_count == 0 || task_count > tasks.size() ||
         dst_fd < 0 || dst_width <= 0 || dst_height <= 0) return false;
 
     const int target_wstride = dst_stride > 0 ? dst_stride : dst_width;
@@ -895,19 +909,15 @@ bool RgaPreprocessor::composeDmaToFdNv12(
         return false;
     }
 
-    std::vector<rga_buffer_handle_t> source_handles;
-    source_handles.reserve(tasks.size());
-    std::vector<rga_buffer_t> source_buffers;
-    std::vector<im_rect> source_rects;
-    std::vector<im_rect> target_rects;
-    std::vector<int> usages;
-    source_buffers.reserve(tasks.size());
-    source_rects.reserve(tasks.size());
-    target_rects.reserve(tasks.size());
-    usages.reserve(tasks.size());
+    std::array<rga_buffer_handle_t, kMaxRgaDmaComposeTasks> source_handles{};
+    std::array<rga_buffer_t, kMaxRgaDmaComposeTasks> source_buffers{};
+    std::array<im_rect, kMaxRgaDmaComposeTasks> source_rects{};
+    std::array<im_rect, kMaxRgaDmaComposeTasks> target_rects{};
+    std::array<int, kMaxRgaDmaComposeTasks> usages{};
+    size_t imported_count = 0;
     auto release_handles = [&]() {
-        for (auto handle : source_handles) {
-            if (handle != 0) releasebuffer_handle(handle);
+        for (size_t i = 0; i < imported_count; ++i) {
+            if (source_handles[i] != 0) releasebuffer_handle(source_handles[i]);
         }
         releasebuffer_handle(dst_handle);
     };
@@ -920,7 +930,8 @@ bool RgaPreprocessor::composeDmaToFdNv12(
 
     bool inputs_ok = true;
     bool task_api_ok = true;
-    for (const auto& task : tasks) {
+    for (size_t task_index = 0; task_index < task_count; ++task_index) {
+        const auto& task = tasks[task_index];
         const int source_wstride = task.src_width_stride > 0
             ? task.src_width_stride : task.src_width;
         const int source_hstride = task.src_height_stride > 0
@@ -932,9 +943,13 @@ bool RgaPreprocessor::composeDmaToFdNv12(
             ? static_cast<int64_t>(task.src_buffer_size) : minimum_source_size;
         const cv::Rect source_bounds(0, 0, task.src_width, task.src_height);
         const cv::Rect target_bounds(0, 0, dst_width, dst_height);
+        const bool rotation_valid =
+            task.rotation == 0 || task.rotation == 90 ||
+            task.rotation == 180 || task.rotation == 270;
         if (task.src_fd < 0 || !task.lease || task.src_width <= 0 || task.src_height <= 0 ||
             source_wstride < task.src_width || source_hstride < task.src_height ||
             source_size < minimum_source_size || source_size > std::numeric_limits<int>::max() ||
+            !rotation_valid ||
             task.source_rect.area() <= 0 || (task.source_rect & source_bounds) != task.source_rect ||
             task.destination_rect.area() <= 0 ||
             (task.destination_rect & target_bounds) != task.destination_rect ||
@@ -954,7 +969,7 @@ bool RgaPreprocessor::composeDmaToFdNv12(
             inputs_ok = false;
             break;
         }
-        source_handles.push_back(src_handle);
+        source_handles[imported_count] = src_handle;
         rga_buffer_t rga_src = wrapbuffer_handle(
             src_handle, task.src_width, task.src_height, source_format,
             source_wstride, source_hstride);
@@ -964,18 +979,15 @@ bool RgaPreprocessor::composeDmaToFdNv12(
         if (task.rotation == 90) usage |= IM_HAL_TRANSFORM_ROT_90;
         else if (task.rotation == 180) usage |= IM_HAL_TRANSFORM_ROT_180;
         else if (task.rotation == 270) usage |= IM_HAL_TRANSFORM_ROT_270;
-        else if (task.rotation != 0) {
-            inputs_ok = false;
-            break;
-        }
         const im_rect source_rect{task.source_rect.x, task.source_rect.y,
                                   task.source_rect.width, task.source_rect.height};
         const im_rect target_rect{task.destination_rect.x, task.destination_rect.y,
                                   task.destination_rect.width, task.destination_rect.height};
-        source_buffers.push_back(rga_src);
-        source_rects.push_back(source_rect);
-        target_rects.push_back(target_rect);
-        usages.push_back(usage);
+        source_buffers[imported_count] = rga_src;
+        source_rects[imported_count] = source_rect;
+        target_rects[imported_count] = target_rect;
+        usages[imported_count] = usage;
+        ++imported_count;
         if (task_api_ok && improcessTask(
                 job, rga_src, rga_dst, {}, source_rect, target_rect, {},
                 nullptr, usage) != IM_STATUS_SUCCESS) {
@@ -990,9 +1002,9 @@ bool RgaPreprocessor::composeDmaToFdNv12(
     // 老BSP可能提供task API头文件但驱动不接受多任务job。逐路同步提交仍然
     // 直接写同一MPP DMA输入，不退回BGR，也不会影响源缓冲释放时机。
     if (inputs_ok && status != IM_STATUS_SUCCESS &&
-        source_buffers.size() == tasks.size()) {
+        imported_count == task_count) {
         status = IM_STATUS_SUCCESS;
-        for (size_t i = 0; i < source_buffers.size(); ++i) {
+        for (size_t i = 0; i < imported_count; ++i) {
             const IM_STATUS one = improcess(
                 source_buffers[i], rga_dst, {}, source_rects[i], target_rects[i], {}, usages[i]);
             if (one != IM_STATUS_SUCCESS) {

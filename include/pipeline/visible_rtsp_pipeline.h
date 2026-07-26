@@ -19,11 +19,12 @@
 #include "config/ini_config.h"                // INI 配置文件解析工具
 #include "data_processing/postprocess.h"      // detect_result_group_t 检测结果结构
 #include "data_collection/stream_loader.h"    // StreamLoader RTSP 流加载器
+#include "pipeline/detection_result_cache.h"  // 固定容量、代际隔离的检测缓存
 #include "pipeline/pipeline_metrics.h"        // PipelineMetrics 管线指标 & RateCounter
 #include "pipeline/frame_hub.h"               // FrameHub 多路帧数据交换中心
 #include "storage/sqlite_store.h"             // 数据持久化存储
 
-namespace pipeline { class InferenceService; }  // 前向声明推理服务类
+namespace pipeline { class InferenceService; class InferenceScheduler; class ResultStore; }  // 前向声明推理与调度服务类
 
 namespace pipeline {  // 管线命名空间
 
@@ -52,6 +53,7 @@ struct VisibleRtspPipelineConfig {
     std::string url;                         // RTSP 拉流 URL 地址
     int pull_interval_ms = 10;               // 拉流间隔（毫秒），控制拉流帧率
     int loader_max_ready_depth = 4;          // StreamLoader 最大就绪帧深度
+    int loader_target_ready_depth = 1;       // 消费后保留帧数，积压超过此值时主动追新
     int loader_rtbufsize_bytes = 1048576;    // StreamLoader 环形缓冲区大小（字节，默认 1MB）
     int loader_stimeout_us = 2000000;        // StreamLoader 单帧超时（微秒，默认 2s）
     int loader_max_delay_us = 100000;        // StreamLoader 最大允许延迟（微秒，默认 100ms）
@@ -104,10 +106,16 @@ public:
     void setInferenceCallback(InferenceCallback cb);
 
     /// 设置流 ID（用于多路 RTSP 区分标识）
-    void setStreamId(int id);
+    void setStreamId(StreamId id);
 
     /// 注入全局共享推理服务（外部持有生命周期）
     void setInferenceService(InferenceService* svc);
+
+    /// 注入中央推理调度器与结果存储（SCH-010/011）
+    void setInferenceSchedulerAndResultStore(InferenceScheduler* scheduler, ResultStore* store) {
+        scheduler_ = scheduler;
+        result_store_ = store;
+    }
 
     /// 获取管线性能指标（只读引用）
     const PipelineMetrics& metrics() const { return metrics_; }
@@ -121,8 +129,35 @@ public:
     /// 解码队列累计丢弃帧数
     std::uint64_t decodedDropTotal() const;
 
+    /// 为降低实时延迟而主动丢弃的旧解码帧数
+    std::uint64_t decodedLatencyDropTotal() const;
+
+    std::uint32_t decodedDescriptorCapacity() const;
+    std::uint32_t decodedDescriptorInUse() const;
+    std::uint32_t decodedDescriptorHighWatermark() const;
+    std::uint64_t decodedDescriptorExhaustedTotal() const;
+    std::uint64_t mppBufferUsageBytes() const;
+    std::uint64_t mppBufferFrameSizeBytes() const;
+    std::uint32_t mppBufferLimit() const;
+    std::uint32_t mppAllocatedBufferEstimate() const;
+
+    /// 最近一帧从硬解完成到处理线程取出的驻留时间
+    std::uint32_t decodedReadyAgeMs() const {
+        return decoded_ready_age_ms_.load(std::memory_order_relaxed);
+    }
+
     /// 推理帧率（滑动窗口计算）
     double inferenceFps() const { return inference_rate_.rate(); }
+
+    /// 成功完成的 COCO/person 模型推理次数
+    std::uint64_t personInferenceCount() const {
+        return person_inference_count_.load(std::memory_order_relaxed);
+    }
+
+    /// 成功完成的 PPE 模型推理次数
+    std::uint64_t ppeInferenceCount() const {
+        return ppe_inference_count_.load(std::memory_order_relaxed);
+    }
 
     /**
      * @brief 从 INI 文件加载配置
@@ -138,47 +173,30 @@ private:
     /// 处理线程主循环：从 StreamLoader 取帧、RGA 转换、回调输出、写 FrameHub
     void processingLoop();
 
-    /// 推理线程主循环：按 interval 取帧送推理服务、缓存检测结果
-    void inferenceLoop();
-
-    /**
-     * @struct InferenceTask
-     * @brief 待推理任务描述
-     *
-     * 处理线程将待推理帧封装为此结构体，通知推理线程处理。
-     */
-    struct InferenceTask {
-        StreamLoader::DecodedHwFrameDesc desc{};         // 解码后的硬件帧描述符（含 DMA fd）
-        std::chrono::system_clock::time_point timestamp{}; // 帧时间戳
-        int64_t capture_mono_ns = 0;                     // 采集时刻 monotonic 时间戳（纳秒）
-    };
-
     VisibleRtspPipelineConfig config_;                   // 管线配置副本
     std::atomic<bool> running_{false};                   // 运行状态标志（所有线程的退出信号）
 
     std::unique_ptr<StreamLoader> loader_;               // RTSP 流加载器（独占所有权）
     std::thread loader_thread_;                          // StreamLoader 内部线程（由 loader 管理）
     std::thread processing_thread_;                      // 处理线程句柄
-    std::thread inference_thread_;                       // 推理线程句柄
-
-    std::mutex inference_mutex_;                         // 推理任务互斥锁
-    std::condition_variable inference_cv_;               // 推理任务条件变量
-    InferenceTask pending_inference_;                    // 待推理任务数据
-    bool inference_pending_ = false;                     // 是否有待推理任务标志
 
     std::mutex detection_mutex_;                         // 检测缓存互斥锁
-    std::array<int64_t, kMaxInferenceModels> cached_detection_mono_ns_{}; // 各模型检测结果时间戳
-    std::array<detect_result_group_t, kMaxInferenceModels> cached_detections_{}; // 缓存的检测结果
-    bool detection_cache_valid_ = false;                 // 检测缓存是否有效
+    DetectionResultCache detection_cache_;               // 检测负载与模型代际高水位
     RateCounter frame_rate_;                             // 处理帧率计数器
     RateCounter inference_rate_;                         // 推理帧率计数器
+    std::atomic<std::uint64_t> person_inference_count_{0}; // 成功完成的 COCO/person 推理次数
+    std::atomic<std::uint64_t> ppe_inference_count_{0};    // 成功完成的 PPE 推理次数
 
     InferenceService* inference_service_ = nullptr;      // 共享推理服务（非持有，外部管理生命周期）
+    InferenceScheduler* scheduler_ = nullptr;            // 中央推理调度器（SCH-010/011 非持有）
+    ResultStore* result_store_ = nullptr;                // 中央结果存储（SCH-010/011 非持有）
+    std::atomic<std::uint64_t> frame_seq_{0};            // 帧序号计数器
 
     DecodedFrameCallback frame_callback_;                // 帧输出回调函数
     InferenceCallback inference_callback_;               // 推理统计回调函数
-    int stream_id_ = 0;                                  // 流 ID 标识
+    StreamId stream_id_ = StreamId::Invalid;             // 稳定六路流 ID
     PipelineMetrics metrics_;                            // 管线性能指标收集器
+    std::atomic<std::uint32_t> decoded_ready_age_ms_{0}; // 解码就绪队列驻留时间
 
     static constexpr std::int64_t kMaxReuseDetectionMs = 700; // 检测结果最大复用时间（毫秒），超时须重新推理
 };

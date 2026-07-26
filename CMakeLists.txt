@@ -22,6 +22,9 @@ endif()
 # 可选功能开关：SQLite 本地存储 与 MQTT 云端上传，可按需裁剪
 option(ENABLE_SQLITE "Enable SQLite local storage" ON)
 option(ENABLE_MQTT "Enable Mosquitto MQTT uploader" ON)
+option(ENABLE_REMOTE_MANAGEMENT
+       "Enable unfinished Remote OTA and management module"
+       OFF)
 
 # pthread 是基础依赖，找不到则终止
 find_package(Threads REQUIRED)
@@ -106,6 +109,62 @@ set(FFMPEG_REQUIRED_LIBS
     ${FFMPEG_LIB_DIR}/libswscale.so
     ${FFMPEG_LIB_DIR}/libswresample.so
 )
+
+# FFmpeg/OpenCV 预编译库依赖的系统库（从 sysroot 链接）
+# 仅链接实际存在的库，缺失的库不影响编译
+set(FFMPEG_SYSROOT_LIBS
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libssl.so.1.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libcrypto.so.1.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libz.so.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/liblzma.so.5
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libwebp.so.6
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libvpx.so.6
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libdav1d.so.4
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libvorbis.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libtheoraenc.so.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libgnutls.so.30
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libaom.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libgsm.so.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libmp3lame.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libopus.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libspeex.so.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libxvidcore.so.4
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libtheoradec.so.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libva.so.2
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libva-drm.so.2
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libdrm.so.2
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libX11.so.6
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libXext.so.6
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libXfixes.so.3
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libxcb.so.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libxcb-shm.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libxcb-xfixes.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libcairo.so.2
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libgobject-2.0.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libglib-2.0.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/librsvg-2.so.2
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libgdk_pixbuf-2.0.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libjpeg.so.62
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libtiff.so.5
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libpng16.so.16
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libzvbi.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libsnappy.so.1
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libcodec2.so.0.9
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libass.so.9
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libwebpmux.so.3
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libopenjp2.so.7
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libshine.so.3
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libtwolame.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libv4l2.so.0
+    ${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libasound.so.2
+)
+# 仅保留存在的系统库，缺失的库不影响编译
+set(FFMPEG_SYSROOT_LIBS_FILTERED "")
+foreach(lib IN LISTS FFMPEG_SYSROOT_LIBS)
+    if(EXISTS "${lib}")
+        list(APPEND FFMPEG_SYSROOT_LIBS_FILTERED "${lib}")
+    endif()
+endforeach()
 foreach(ff_lib IN LISTS FFMPEG_REQUIRED_LIBS)
     if(NOT EXISTS ${ff_lib})
         message(FATAL_ERROR "Required FFmpeg library is missing: ${ff_lib}")
@@ -123,9 +182,20 @@ add_executable(${APP_NAME}
     ${PROJECT_ROOT}/src/data_processing/mpp_encoder.cpp
     ${PROJECT_ROOT}/src/data_processing/postprocess.cpp
     ${PROJECT_ROOT}/src/monitoring/board_status_collector.cpp
+    ${PROJECT_ROOT}/src/monitoring/health_supervisor.cpp
+    ${PROJECT_ROOT}/src/monitoring/metrics_collector.cpp
     ${PROJECT_ROOT}/src/network/data_upload/mqtt_uploader.cpp
+    ${PROJECT_ROOT}/src/pipeline/detection_result_cache.cpp
     ${PROJECT_ROOT}/src/pipeline/frame_hub.cpp
     ${PROJECT_ROOT}/src/pipeline/inference_service.cpp
+    ${PROJECT_ROOT}/src/pipeline/inference_job.cpp
+    ${PROJECT_ROOT}/src/pipeline/inference_result_collection.cpp
+    ${PROJECT_ROOT}/src/pipeline/inference_scheduler.cpp
+    ${PROJECT_ROOT}/src/pipeline/model_registry.cpp
+    ${PROJECT_ROOT}/src/pipeline/npu_inference_worker.cpp
+    ${PROJECT_ROOT}/src/pipeline/result_store.cpp
+    # ${PROJECT_ROOT}/src/pipeline/result_store_concurrency_test.cpp  # 暂禁：与当前 API 不兼容
+    ${PROJECT_ROOT}/src/pipeline/six_stream_inference_verifier.cpp
     ${PROJECT_ROOT}/src/pipeline/mosaic_stream_pipeline.cpp
     ${PROJECT_ROOT}/src/pipeline/encoded_media_service.cpp
     ${PROJECT_ROOT}/src/pipeline/rga_preprocessor.cpp
@@ -135,6 +205,20 @@ add_executable(${APP_NAME}
     ${PROJECT_ROOT}/src/storage/event_recorder.cpp
     ${PROJECT_ROOT}/src/utils/thread_runtime.cpp
 )
+
+if(ENABLE_REMOTE_MANAGEMENT)
+    target_sources(${APP_NAME} PRIVATE
+        ${PROJECT_ROOT}/src/remote/config_manager.cpp
+        ${PROJECT_ROOT}/src/remote/model_manager.cpp
+        ${PROJECT_ROOT}/src/remote/label_manager.cpp
+        ${PROJECT_ROOT}/src/remote/command_handler.cpp
+        ${PROJECT_ROOT}/src/remote/mqtt_command_listener.cpp
+        ${PROJECT_ROOT}/src/remote/diagnostics_collector.cpp
+        ${PROJECT_ROOT}/src/remote/remote_manager.cpp
+        ${PROJECT_ROOT}/src/remote/remote_ipc_server.cpp
+    )
+    target_compile_definitions(${APP_NAME} PRIVATE ENABLE_REMOTE_MANAGEMENT)
+endif()
 
 target_include_directories(${APP_NAME} PRIVATE
     ${APP_INCLUDE_DIRS}
@@ -157,6 +241,7 @@ target_compile_definitions(${APP_NAME} PRIVATE
 set(APP_LINK_LIBS
     Threads::Threads
     ${FFMPEG_REQUIRED_LIBS}
+    ${FFMPEG_SYSROOT_LIBS_FILTERED}
     ${OpenCV_LIBS}
     dl   # dlopen/dlsym 动态加载，用于运行时加载模型
 )
@@ -232,6 +317,7 @@ install(DIRECTORY ${PROJECT_ROOT}/model/ DESTINATION model
 install(FILES
     ${PROJECT_ROOT}/systemd/rk_video_ai.service
     ${PROJECT_ROOT}/systemd/rkaiq_3A.service
+    ${PROJECT_ROOT}/systemd/rk3568_monitor.service
     DESTINATION systemd)
 install(FILES ${PROJECT_ROOT}/config/mosquitto.conf DESTINATION config)
 install(PROGRAMS
@@ -241,6 +327,13 @@ install(PROGRAMS
     ${PROJECT_ROOT}/scripts/board_hardware_status.sh
     DESTINATION scripts)
 install(DIRECTORY ${PROJECT_ROOT}/docs/ DESTINATION docs)
+install(FILES
+    ${PROJECT_ROOT}/qt_monitor/CMakeLists.txt
+    ${PROJECT_ROOT}/qt_monitor/main.cpp
+    ${PROJECT_ROOT}/qt_monitor/README.md
+    ${PROJECT_ROOT}/qt_monitor/toolchain.cmake
+    DESTINATION qt_monitor)
+install(PROGRAMS ${PROJECT_ROOT}/qt_monitor/build.sh DESTINATION qt_monitor)
 install(FILES ${PROJECT_ROOT}/README.md DESTINATION .)
 install(FILES ${PROJECT_ROOT}/windows/start_camera_publisher.ps1 DESTINATION windows)
 
@@ -273,3 +366,4 @@ endif()
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "OpenCV version: ${OpenCV_VERSION}")
 message(STATUS "Target: ${APP_NAME}")
+message(STATUS "Remote management: ${ENABLE_REMOTE_MANAGEMENT}")

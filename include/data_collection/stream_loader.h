@@ -9,7 +9,7 @@
  *
  * 核心设计要点：
  * - 零拷贝DMA-BUF传递：帧数据以文件描述符形式传递，避免GPU/CPU间拷贝
- * - 生产者-消费者模式：解码回调（生产者）写入ready_queue_，
+ * - 生产者-消费者模式：解码回调（生产者）写入固定描述符池，
  *   上层管线通过waitAndGetDecodedFrame（消费者）阻塞等待取出帧
  * - 帧描述符回收机制：消费者处理后调用releaseDecodedFrame归还槽位
  * - 自动重连：operator()线程检测断流后使用指数退避策略自动恢复
@@ -28,18 +28,18 @@ extern "C"
 }
 
 #include "data_processing/mpp_decoder.h"    // MPP硬件解码器（Rockchip平台H.264/H.265硬解）
+#include "data_collection/fixed_descriptor_pool.hpp"
 
+#include <array>
 #include <chrono>
 #include <thread>
 #include <atomic>
 #include <functional>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 
 /**
  * @brief MPP解码器帧回调函数类型
@@ -76,6 +76,7 @@ public:
      */
     struct RuntimeOptions {
         size_t max_ready_depth = 4;         // 就绪队列最大深度
+        size_t target_ready_depth = 1;      // 消费后保留的帧数；超出时主动丢旧追新
         int rtbufsize_bytes = 2097152;      // RTSP接收缓冲区大小（字节，默认2MB）
         int stimeout_us = 500000;           // 流超时（微秒，默认500ms）
         int max_delay_us = 100000;          // 最大延迟（微秒，默认100ms）
@@ -97,6 +98,7 @@ public:
         int format = MPP_FMT_YUV420SP;     // MPP_FMT_YUV420SP(NV12) / YUV422SP(NV16)
         size_t buffer_size = 0;            // DMA缓冲区总大小（字节）
         int64_t pts_us = -1;               // 输入码流PTS（微秒），用于消除异步解码回调抖动
+        int64_t ready_mono_ns = 0;         // 硬解完成进入就绪队列的单调时钟时间
         std::shared_ptr<void> frame_hold;  // 帧生命周期令牌
 
         bool valid() const {
@@ -113,9 +115,7 @@ public:
     AVBSFContext *bsf_ctx = NULL;          // 位流过滤器上下文（H.264格式转换）
     const AVBitStreamFilter *bsf = nullptr; // 位流过滤器指针（h264_mp4toannexb）
 
-    bool got_key_frame = false;            // 是否已收到关键帧（I帧）
     AVPacket *temp_pkt = nullptr;          // av_read_frame 的临时数据包容器
-    int current_pkt_id = 0;                // 当前数据包编号（递增计数）
     int stream_loader_id;                  // 流加载器唯一标识号
     char *stream_url = nullptr;            // 流地址（RTSP URL 或文件路径）
     int width = 0;                         // 视频宽度
@@ -157,7 +157,7 @@ public:
      * @brief 解码回调入口（生产者侧）
      *
      * 由 mpp_decoder_frame_callback 调用，将新解码帧推入就绪队列。
-     * 内部执行：回收队列排空 → holder map上限保护 → 就绪队列深度控制 → 入队+通知
+     * 内部执行：固定槽位申请 → 就绪深度控制 → 入队+通知
      */
     void onDecodedFrame(const DecodedHwFrameDesc& hw_desc);
 
@@ -169,9 +169,16 @@ public:
 
     size_t readyDepth() const;               // 当前就绪队列帧数
     size_t maxReadyDepth() const;            // 就绪队列最大深度配置值
-    std::uint64_t droppedReadyCount() const;  // 因队列满丢弃的帧数
-    std::uint64_t droppedHolderCount() const; // 因holder map满丢弃的帧数
     std::uint64_t droppedTotalCount() const;  // 总丢弃帧数
+    std::uint64_t droppedLatencyCount() const;// 为追赶实时画面主动丢弃的旧帧数
+    size_t descriptorCapacity() const;        // 固定描述符槽位总数
+    size_t descriptorInUse() const;           // ready + in-flight 当前总数
+    size_t descriptorHighWatermark() const;   // 描述符槽位历史峰值
+    std::uint64_t descriptorExhaustedCount() const; // 全部 in-flight 时拒绝新帧数
+    size_t mppBufferUsageBytes() const;        // MPP 解码帧缓冲组已分配字节数
+    size_t mppBufferFrameSizeBytes() const;    // MPP 单个解码帧缓冲大小
+    std::uint32_t mppBufferLimit() const;      // MPP 解码帧缓冲配置上限
+    std::uint32_t mppAllocatedBufferEstimate() const; // 由 usage/frame_size 推算的已分配帧数
 
     // ========================================================================
     // 流生命周期
@@ -223,7 +230,7 @@ public:
      *
      * 线程模型：单生产者线程（此operator()）持续从网络拉流并提交MPP硬解。
      * MPP解码完成后通过回调（mpp_decoder_frame_callback）异步通知，
-     * 将帧描述符推入 ready_queue_。消费者线程通过 waitAndGetDecodedFrame 取帧。
+     * 将帧描述符推入固定池。消费者线程通过 waitAndGetDecodedFrame 取帧。
      *
      * 自动重连策略（指数退避）：
      * - 检测 status != 0 → close() → open() 循环重试
@@ -234,32 +241,18 @@ public:
     void operator()();
 
 private:
-    /** @brief 解码帧槽位，封装一帧的完整描述符 */
-    struct DecodedFrameSlot {
-        DecodedHwFrameDesc hw_desc;
-    };
-
-    /**
-     * @brief 排空待回收队列（调用前必须已持有 desc_mutex_ 锁）
-     *
-     * 遍历 recycle_queue_，逐一从 out_desc_to_holder_ 映射表中移除条目，
-     * 释放 shared_ptr 引用以允许MPP回收DMA缓冲区。
-     */
-    void drainPendingRecycleQueueLocked();
-
     // ========================================================================
     // 帧管理数据结构 — 生产者-消费者模型核心
     // ========================================================================
+    static constexpr size_t kDescriptorPoolCapacity = 16;
+    using DescriptorPool =
+        data_collection::FixedDescriptorPool<
+            DecodedHwFrameDesc, kDescriptorPoolCapacity>;
     mutable std::mutex desc_mutex_;                                  // 保护以下所有成员的互斥锁
     std::condition_variable desc_cv_;                                // 消费者等待条件变量
-    std::deque<uint64_t> ready_queue_;                               // 就绪队列（FIFO，存放desc_id）
-    std::deque<uint64_t> recycle_queue_;                             // 回收队列（延迟回收desc_id）
-    std::unordered_map<uint64_t, std::shared_ptr<DecodedFrameSlot>>
-        out_desc_to_holder_;                                         // desc_id → 帧槽位映射(O(1)查找)
-    uint64_t next_desc_id_ = 1;                                      // 单调递增描述符ID生成器
+    DescriptorPool descriptor_pool_;                                // 固定 ready + in-flight 槽位池
     size_t max_ready_depth_ = 4;                                     // 就绪队列最大深度
-    std::uint64_t dropped_ready_count_ = 0;                          // 队列满丢弃计数
-    std::uint64_t dropped_holder_count_ = 0;                         // holder表满丢弃计数
+    size_t target_ready_depth_ = 1;                                  // 消费后允许保留的帧数
 
     // ========================================================================
     // 网络流运行时参数

@@ -14,6 +14,7 @@
 #include "data_collection/stream_loader.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 
 namespace {
@@ -21,31 +22,6 @@ int streamLoaderInterrupt(void* opaque) {
     auto* loader = static_cast<StreamLoader*>(opaque);
     return loader && loader->stopFlag.load(std::memory_order_relaxed) ? 1 : 0;
 }
-}
-
-// ============================================================================
-// Annex B 格式检测
-// ============================================================================
-
-/**
- * @brief 判断数据缓冲区是否为 Annex B 格式
- *
- * Annex B 是 H.264/H.265 字节流格式，每个NAL单元以起始码开头：
- * - 3字节: 0x000001
- * - 4字节: 0x00000001
- *
- * MPP硬件解码器要求输入必须为Annex B格式。
- * 另一种常见格式是AVCC（长度前缀），常见于MP4容器，需通过BSF转换。
- */
-int is_annexb(const uint8_t *buf, size_t buf_size)
-{
-    if (buf_size >= 4) {
-        if ((buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0x01) ||
-            (buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0x00 && buf[3] == 0x01)) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 // ============================================================================
@@ -114,6 +90,8 @@ void mpp_decoder_frame_callback(void *buffer,
     hw_desc.format = base_format;
     hw_desc.buffer_size = buffer_size;
     hw_desc.pts_us = pts_us;
+    hw_desc.ready_mono_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     hw_desc.frame_hold = frame_hold_token;
 
     loader->onDecodedFrame(hw_desc);
@@ -127,34 +105,43 @@ bool StreamLoader::waitAndGetDecodedFrame(uint64_t& out_desc_id,
                                           DecodedHwFrameDesc& out_hw_desc,
                                           std::chrono::milliseconds timeout)
 {
+    // MPP holder 的最后一个引用可能进入阻塞回收路径，必须在 desc_mutex_ 解锁后析构。
+    std::array<DecodedHwFrameDesc, kDescriptorPoolCapacity> retired{};
+    size_t retired_count = 0;
+    DecodedHwFrameDesc acquired;
+    uint64_t acquired_id = 0;
     std::unique_lock<std::mutex> lock(desc_mutex_);
 
     // 消费者阻塞点：condition_variable::wait_for 等待生产者通知
-    // 唤醒条件：(1) ready_queue_ 非空 → 有帧可消费  (2) stopFlag → 流停止
+    // 唤醒条件：(1) 固定池存在 ready 帧  (2) stopFlag → 流停止
     if (!desc_cv_.wait_for(lock, timeout, [this]() {
-            return !ready_queue_.empty() || stopFlag.load();
+            return descriptor_pool_.readySize() > 0 || stopFlag.load();
         })) {
         return false; // 超时
     }
 
-    if (ready_queue_.empty()) {
+    if (descriptor_pool_.readySize() == 0) {
         return false; // stopFlag 触发的唤醒，无帧可消费
     }
 
-    // 队列深度仅为2，按FIFO快速排空短突发。WSL/USB摄像头常把相邻帧成批
-    // 交付；若每次只取最新帧，会稳定误丢约4~6fps。真正过载时仍由
-    // onDecodedFrame() 的有界队列“丢最旧”策略阻止无限积压。
-    const uint64_t desc_id = ready_queue_.front();
-    ready_queue_.pop_front();
-
-    // 校验帧槽位有效性
-    auto it = out_desc_to_holder_.find(desc_id);
-    if (it == out_desc_to_holder_.end() || !it->second || !it->second->hw_desc.valid()) {
+    if (!descriptor_pool_.takeNext(
+            target_ready_depth_, acquired_id, acquired,
+            retired, retired_count)) {
+        lock.unlock();
         return false;
     }
-
-    out_hw_desc = it->second->hw_desc;
-    out_desc_id = desc_id;
+    if (!acquired.valid()) {
+        DecodedHwFrameDesc invalid;
+        descriptor_pool_.release(acquired_id, invalid);
+        if (retired_count < retired.size()) {
+            retired[retired_count++] = std::move(invalid);
+        }
+        lock.unlock();
+        return false;
+    }
+    lock.unlock();
+    out_desc_id = acquired_id;
+    out_hw_desc = std::move(acquired);
     return true;
 }
 
@@ -162,10 +149,13 @@ void StreamLoader::releaseDecodedFrame(uint64_t desc_id)
 {
     if (desc_id == 0) return;
 
-    std::lock_guard<std::mutex> lock(desc_mutex_);
-    // 延迟回收：推入回收队列，立即排空（避免在热路径上直接操作map）
-    recycle_queue_.push_back(desc_id);
-    drainPendingRecycleQueueLocked();
+    // 最后一个 frame_hold 析构时可能进入 MPP 回收路径，不能在 desc_mutex_
+    // 内执行。先移出 holder 并擦除映射，解锁后再让局部引用析构。
+    DecodedHwFrameDesc retired;
+    {
+        std::lock_guard<std::mutex> lock(desc_mutex_);
+        descriptor_pool_.release(desc_id, retired);
+    }
 }
 
 // ============================================================================
@@ -176,39 +166,14 @@ void StreamLoader::onDecodedFrame(const DecodedHwFrameDesc& hw_desc)
 {
     if (!hw_desc.valid()) return;
 
-    std::lock_guard<std::mutex> lock(desc_mutex_);
-
-    // 步骤1: 排空回收队列，释放已消费holder
-    drainPendingRecycleQueueLocked();
-
-    // 步骤2: Holder Map 上限保护（防止描述符ID泄漏导致内存无限增长）
-    // 只能淘汰尚未被消费者取走的帧（仍在 ready_queue_ 中的帧），
-    // 已出队但未回收的帧可能正被RGA/NPU读取，不可擅自释放。
-    constexpr size_t kMaxHolderMapSize = 64;
-    while (out_desc_to_holder_.size() >= kMaxHolderMapSize && !ready_queue_.empty()) {
-        const uint64_t oldest_ready_id = ready_queue_.front();
-        ready_queue_.pop_front();
-        out_desc_to_holder_.erase(oldest_ready_id);
-        dropped_holder_count_++;
+    DecodedHwFrameDesc retired;
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(desc_mutex_);
+        accepted = descriptor_pool_.submit(
+            hw_desc, max_ready_depth_, retired);
     }
-
-    // 步骤3: 就绪队列深度控制 — "保最新、丢最旧"策略
-    // RTSP实时链路优先低延迟，积压帧仅增加端到端延迟，丢弃最旧帧更合理。
-    while (ready_queue_.size() >= max_ready_depth_) {
-        const uint64_t old_id = ready_queue_.front();
-        ready_queue_.pop_front();
-        out_desc_to_holder_.erase(old_id);
-        dropped_ready_count_++;
-    }
-
-    // 步骤4: 创建帧槽位 → 分配desc_id → 入队 → 通知消费者
-    auto holder = std::make_shared<DecodedFrameSlot>();
-    holder->hw_desc = hw_desc;
-
-    const uint64_t desc_id = next_desc_id_++;
-    out_desc_to_holder_[desc_id] = std::move(holder);
-    ready_queue_.push_back(desc_id);
-    desc_cv_.notify_one();
+    if (accepted) desc_cv_.notify_one();
 }
 
 // ============================================================================
@@ -217,7 +182,9 @@ void StreamLoader::onDecodedFrame(const DecodedHwFrameDesc& hw_desc)
 
 void StreamLoader::configureRuntime(const RuntimeOptions& options) {
     std::lock_guard<std::mutex> lock(desc_mutex_);
-    max_ready_depth_ = std::max<size_t>(1, options.max_ready_depth);
+    max_ready_depth_ = std::clamp(
+        options.max_ready_depth, size_t{1}, kDescriptorPoolCapacity);
+    target_ready_depth_ = std::min(options.target_ready_depth, max_ready_depth_ - 1);
     rtbufsize_bytes_ = std::max(1024, options.rtbufsize_bytes);
     stimeout_us_ = std::max(100000, options.stimeout_us);
     max_delay_us_ = std::max(0, options.max_delay_us);
@@ -226,7 +193,7 @@ void StreamLoader::configureRuntime(const RuntimeOptions& options) {
 
 size_t StreamLoader::readyDepth() const {
     std::lock_guard<std::mutex> lock(desc_mutex_);
-    return ready_queue_.size();
+    return descriptor_pool_.readySize();
 }
 
 size_t StreamLoader::maxReadyDepth() const {
@@ -234,29 +201,51 @@ size_t StreamLoader::maxReadyDepth() const {
     return max_ready_depth_;
 }
 
-std::uint64_t StreamLoader::droppedReadyCount() const {
-    std::lock_guard<std::mutex> lock(desc_mutex_);
-    return dropped_ready_count_;
-}
-
-std::uint64_t StreamLoader::droppedHolderCount() const {
-    std::lock_guard<std::mutex> lock(desc_mutex_);
-    return dropped_holder_count_;
-}
-
 std::uint64_t StreamLoader::droppedTotalCount() const {
     std::lock_guard<std::mutex> lock(desc_mutex_);
-    return dropped_ready_count_ + dropped_holder_count_;
+    return descriptor_pool_.readyDrops() +
+           descriptor_pool_.exhaustedTotal() +
+           descriptor_pool_.latencyDrops();
 }
 
-void StreamLoader::drainPendingRecycleQueueLocked()
-{
-    // 调用前必须已持有 desc_mutex_（函数名 Locked 后缀表示此约定）
-    while (!recycle_queue_.empty()) {
-        const uint64_t id = recycle_queue_.front();
-        recycle_queue_.pop_front();
-        out_desc_to_holder_.erase(id);
-    }
+std::uint64_t StreamLoader::droppedLatencyCount() const {
+    std::lock_guard<std::mutex> lock(desc_mutex_);
+    return descriptor_pool_.latencyDrops();
+}
+
+size_t StreamLoader::descriptorCapacity() const {
+    return kDescriptorPoolCapacity;
+}
+
+size_t StreamLoader::descriptorInUse() const {
+    std::lock_guard<std::mutex> lock(desc_mutex_);
+    return descriptor_pool_.inUse();
+}
+
+size_t StreamLoader::descriptorHighWatermark() const {
+    std::lock_guard<std::mutex> lock(desc_mutex_);
+    return descriptor_pool_.highWatermark();
+}
+
+std::uint64_t StreamLoader::descriptorExhaustedCount() const {
+    std::lock_guard<std::mutex> lock(desc_mutex_);
+    return descriptor_pool_.exhaustedTotal();
+}
+
+size_t StreamLoader::mppBufferUsageBytes() const {
+    return decoder.bufferGroupUsageBytes();
+}
+
+size_t StreamLoader::mppBufferFrameSizeBytes() const {
+    return decoder.bufferFrameSizeBytes();
+}
+
+std::uint32_t StreamLoader::mppBufferLimit() const {
+    return decoder.bufferLimit();
+}
+
+std::uint32_t StreamLoader::mppAllocatedBufferEstimate() const {
+    return decoder.allocatedBufferEstimate();
 }
 
 // ============================================================================
@@ -306,13 +295,13 @@ void StreamLoader::close()
     isnotAnnexB = false;
 
     // 清理帧队列并唤醒所有等待者
+    std::array<DecodedHwFrameDesc, kDescriptorPoolCapacity> retired{};
+    size_t retired_count = 0;
     {
         std::lock_guard<std::mutex> lock(desc_mutex_);
-        ready_queue_.clear();
-        recycle_queue_.clear();
-        out_desc_to_holder_.clear();
-        desc_cv_.notify_all();
+        descriptor_pool_.clear(retired, retired_count);
     }
+    desc_cv_.notify_all();
 }
 
 /**
@@ -412,8 +401,8 @@ StreamLoader::~StreamLoader()
  * 成功后 operator() 线程只需持续 read_frame() 即可。
  *
  * 初始化步骤：
- * 1. 防御式close()清理残留
- * 2. 分配AVPacket/AVCodecParameters
+ * 1. 防御式 close() 清理残留
+ * 2. 分配 AVPacket/AVCodecParameters
  * 3. 配置FFmpeg网络选项（低延迟、TCP重连、实时模式）
  * 4. avformat_open_input（RTSP: OPTIONS→DESCRIBE→SETUP→PLAY）
  * 5. avformat_find_stream_info（解析SPS/PPS获取编码参数和分辨率）
@@ -513,7 +502,17 @@ int StreamLoader::open()
     }
 
     // 初始化MPP硬件解码器
-    AVCodecID rtsp_format = fmtCtx->streams[videoStreamIndex]->codecpar->codec_id;
+    AVStream* video_stream = fmtCtx->streams[videoStreamIndex];
+    AVCodecID rtsp_format = video_stream->codecpar->codec_id;
+    const AVRational detected_rate = av_guess_frame_rate(
+        fmtCtx, video_stream, nullptr);
+    int decoder_fps = 30;
+    if (detected_rate.num > 0 && detected_rate.den > 0) {
+        decoder_fps = std::clamp(
+            static_cast<int>(std::lround(av_q2d(detected_rate))), 1, 120);
+    }
+    std::cout << "[StreamLoader] detected frame rate: "
+              << decoder_fps << " fps" << std::endl;
 
     if (status == 0) {
         int ret = 0;
@@ -521,7 +520,7 @@ int StreamLoader::open()
 
         switch (rtsp_format) {
         case AV_CODEC_ID_H264:
-            ret = decoder.Init(264, 25, src_buffer, stream_loader_id);
+            ret = decoder.Init(264, decoder_fps, src_buffer, stream_loader_id);
             if (ret <= 0) {
                 std::cerr << "H264 decoder init failed" << std::endl;
                 close();
@@ -556,7 +555,7 @@ int StreamLoader::open()
 
         case AV_CODEC_ID_HEVC:
             // H.265原生使用AnnexB格式，无需BSF转换
-            ret = decoder.Init(265, 25, src_buffer, stream_loader_id);
+            ret = decoder.Init(265, decoder_fps, src_buffer, stream_loader_id);
             if (ret <= 0) {
                 std::cerr << "HEVC decoder init failed" << std::endl;
                 close();
@@ -594,7 +593,7 @@ int StreamLoader::open()
  *
  * 线程模型：
  * - 单生产者线程持续 av_read_frame → MPP解码
- * - MPP回调异步推送帧到 ready_queue_（生产者-消费者队列）
+ * - MPP回调异步推送帧到固定描述符池（生产者-消费者队列）
  * - 上层管线通过 waitAndGetDecodedFrame 阻塞消费
  *
  * 自动重连（指数退避）：

@@ -17,8 +17,12 @@
 #include "data_processing/mpp_encoder.h"
 
 #include <algorithm>  // std::max
+#include <atomic>     // std::atomic_bool
+#include <cerrno>     // errno
+#include <cstdint>    // std::uint64_t
 #include <cstring>    // std::memset
 #include <iostream>   // std::cerr, std::cout
+#include <sys/ioctl.h> // ioctl/_IOW
 
 #include "mpp_buffer.h"   // MppBuffer/MppBufferGroup 操作：mpp_buffer_get_ptr/mpp_buffer_get_fd 等
 #include "rk_venc_cfg.h"  // 编码器配置键定义：prep:width, rc:mode, h264:profile 等
@@ -35,6 +39,46 @@ namespace {
  * 不对齐会导致编码失败或图像花屏。这是 MPP 驱动层的硬性约束。
  */
 int align16(int value) { return (value + 15) & ~15; }
+
+// Keep the executable independent from newer MPP sync symbols such as
+// mpp_buffer_sync_begin_f().  Older RK3568 images may ship a libmpp without
+// those exports even though the local headers define macros that reference
+// them.  The dma-buf ioctl has the same cache-coherency purpose and is stable
+// across the kernel side used by Rockchip BSPs.
+struct RkDmaBufSync {
+    std::uint64_t flags = 0;
+};
+
+constexpr std::uint64_t kDmaBufSyncRead = 1ULL << 0;
+constexpr std::uint64_t kDmaBufSyncWrite = 2ULL << 0;
+constexpr std::uint64_t kDmaBufSyncRw = kDmaBufSyncRead | kDmaBufSyncWrite;
+constexpr std::uint64_t kDmaBufSyncStart = 0ULL << 2;
+constexpr std::uint64_t kDmaBufSyncEnd = 1ULL << 2;
+#define RK_DMA_BUF_IOCTL_SYNC _IOW('b', 0, RkDmaBufSync)
+
+bool syncDmaBufferForCpu(int fd, std::uint64_t flags, const char* phase) {
+    if (fd < 0) return false;
+
+    RkDmaBufSync sync{flags};
+    if (::ioctl(fd, RK_DMA_BUF_IOCTL_SYNC, &sync) == 0) return true;
+
+    const int saved_errno = errno;
+    if (saved_errno == ENOTTY || saved_errno == ENOSYS || saved_errno == EINVAL) {
+        static std::atomic_bool warned{false};
+        if (!warned.exchange(true)) {
+            std::cerr << "[MppEncoder] DMA_BUF_IOCTL_SYNC unsupported by fd="
+                      << fd << " (" << std::strerror(saved_errno)
+                      << "); continuing without explicit CPU cache sync\n";
+        }
+        return true;
+    }
+
+    std::cerr << "[MppEncoder] DMA_BUF_IOCTL_SYNC " << phase
+              << " failed fd=" << fd
+              << " errno=" << saved_errno
+              << " (" << std::strerror(saved_errno) << ")\n";
+    return false;
+}
 }  // namespace
 
 /**
@@ -163,11 +207,19 @@ bool MppH264Encoder::initialize(int width, int height, int fps, int bitrate) {
     // 原理：H.264 编码器使用整帧（含对齐填充行）进行运动搜索/补偿，
     // 如果填充区域是随机数据，会被当成"运动区域"导致压缩效率下降和编码伪影。
     if (auto* input = inputData()) {
-        mpp_buffer_sync_begin(frame_buffer_);
+        if (!beginInputCpuAccess()) {
+            std::cerr << "[MppEncoder] failed to begin CPU access for padding init\n";
+            shutdown();
+            return false;
+        }
         const size_t y_size = static_cast<size_t>(stride_) * vertical_stride_;  // Y平面大小
         std::memset(input, 16, y_size);              // Y平面填充为16（黑电平），避免亮度噪点
         std::memset(input + y_size, 128, y_size / 2); // UV平面填充为128（无色差），避免彩色伪影
-        mpp_buffer_sync_end(frame_buffer_);
+        if (!endInputCpuAccess()) {
+            std::cerr << "[MppEncoder] failed to end CPU access for padding init\n";
+            shutdown();
+            return false;
+        }
     }
 
     std::cout << "[MppEncoder] initialized H.264 " << width_ << 'x' << height_
@@ -220,11 +272,15 @@ size_t MppH264Encoder::inputSize() const {
 }
 
 bool MppH264Encoder::beginInputCpuAccess() {
-    return frame_buffer_ && mpp_buffer_sync_begin(frame_buffer_) == MPP_OK;
+    return frame_buffer_ &&
+           syncDmaBufferForCpu(
+               inputFd(), kDmaBufSyncStart | kDmaBufSyncRw, "begin");
 }
 
 bool MppH264Encoder::endInputCpuAccess() {
-    return frame_buffer_ && mpp_buffer_sync_end(frame_buffer_) == MPP_OK;
+    return frame_buffer_ &&
+           syncDmaBufferForCpu(
+               inputFd(), kDmaBufSyncEnd | kDmaBufSyncRw, "end");
 }
 
 /**

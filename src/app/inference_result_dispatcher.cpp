@@ -10,6 +10,7 @@
 
 #include "app/inference_result_dispatcher.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <utility>
@@ -43,7 +44,9 @@ bool InferenceResultDispatcher::start(data_lifecycle::SqliteStore* store,
     policy_ = policy;
 
     // 策略参数下限保护：避免运行时异常
-    policy_.queue_size = std::max(1, policy_.queue_size);
+    constexpr int kMaxDispatchQueueSize = 4096;
+    policy_.queue_size =
+        std::clamp(policy_.queue_size, 1, kMaxDispatchQueueSize);
     policy_.drop_warn_interval_ms = std::max(200, policy_.drop_warn_interval_ms);
     policy_.dynamic_sample_step_ms = std::max(100, policy_.dynamic_sample_step_ms);
     policy_.dynamic_sample_max_ms = std::max(policy_.inference_sample_ms, policy_.dynamic_sample_max_ms);

@@ -33,7 +33,9 @@ fi
 # --- 安装 Debian 系统依赖包 ---
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    libsqlite3-0 sqlite3 libmosquitto1 mosquitto mosquitto-clients
+    libsqlite3-0 sqlite3 libmosquitto1 mosquitto mosquitto-clients \
+    qtbase5-dev qtbase5-dev-tools libqt5widgets5 libqt5gui5 libqt5core5a \
+    fonts-noto-cjk build-essential
 
 # v4l-utils 仅在系统中不存在 v4l2-ctl 时才安装，避免升级已适配 RKISP 的定制版本
 if ! command -v v4l2-ctl >/dev/null 2>&1; then
@@ -45,11 +47,20 @@ install -d -m 0755 /etc/mosquitto/conf.d
 install -m 0644 "$ROOT/config/mosquitto.conf" /etc/mosquitto/conf.d/rk3568.conf
 install -m 0644 "$ROOT/systemd/rk_video_ai.service" /etc/systemd/system/rk_video_ai.service
 install -m 0644 "$ROOT/systemd/rkaiq_3A.service" /etc/systemd/system/rkaiq_3A.service
+install -m 0644 "$ROOT/systemd/rk3568_monitor.service" /etc/systemd/system/rk3568_monitor.service
+
+if [ -f "$ROOT/qt_monitor/build.sh" ]; then
+    chmod +x "$ROOT/qt_monitor/build.sh"
+    "$ROOT/qt_monitor/build.sh" --install-prefix "$ROOT"
+else
+    echo "qt_monitor/build.sh missing; monitor service will stay inactive" >&2
+fi
 
 systemctl daemon-reload
 
 # 主程序按用户要求不设开机自启；基础依赖必须随系统启动。
 systemctl disable --now rk_video_ai.service 2>/dev/null || true
+systemctl disable --now rk3568_monitor.service 2>/dev/null || true
 systemctl enable --now mosquitto.service
 if [ -x /usr/bin/rkaiq_3A_server ] && \
    [ -f /etc/iqfiles/imx415_CMK-OT1522-FG3_CS-P1150-IRC-8M-FAU.json ]; then
@@ -63,4 +74,5 @@ echo "WSL publish:      rtsp://192.168.137.1:8554/result"
 echo "WSL WebRTC page:  http://192.168.137.1:8889/result"
 echo "Autostart dependencies: mosquitto + rkaiq_3A"
 echo "Autostart main program: disabled"
+echo "Qt monitor:       follows rk_video_ai.service when /dev/fb0 is present"
 echo "Manual start: $ROOT/scripts/start_board_services.sh"

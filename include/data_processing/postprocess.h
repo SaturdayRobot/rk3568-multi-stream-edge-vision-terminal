@@ -28,6 +28,7 @@
 #define _RKNN_ZERO_COPY_DEMO_POSTPROCESS_H_
 
 #include <stdint.h>    // int8_t, int32_t 等固定宽度整数类型
+#include <cstddef>     // size_t
 #include <string>      // std::string，用于标签路径和类别名称
 #include <vector>      // std::vector，用于存储量化参数和中间结果
 #include "rknn_api.h"  // Rockchip RKNN API：rknn_tensor_attr（张量属性，含 zp/scale/dims）等类型
@@ -82,27 +83,74 @@ typedef struct _detect_result_group_t
 } detect_result_group_t;
 
 /**
+ * @brief 每个模型独占的 YOLOv8 固定后处理工作区
+ *
+ * initialize() 仅在模型初始化阶段调用，按三个输出分支的全部网格数量一次性
+ * 分配候选框、置信度、类别和排序槽位。逐帧后处理只覆盖既有元素，不扩容。
+ */
+struct Yolov8PostprocessWorkspace
+{
+    bool initialize(const rknn_tensor_attr* attrs,
+                    int output_count,
+                    int class_num,
+                    const std::string& label_path = "");
+    void resetFrame() noexcept;
+    bool validFor(int class_num) const noexcept;
+
+    size_t candidate_capacity = 0;
+    size_t candidate_count = 0;
+    int class_count = 0;
+    bool initialized = false;
+    std::vector<float> boxes;
+    std::vector<float> probabilities;
+    std::vector<int> classes;
+    std::vector<int> order;
+    std::vector<uint8_t> class_present;
+    std::vector<uint8_t> class_enabled;
+    std::vector<std::string> labels;
+};
+
+/**
  * @brief 设置标签文件路径（在首次推理前调用）
  * @param path 标签文件路径（如 "../model/labels/coco_80.txt"）
  *
  * 允许外部动态配置标签文件路径，替代硬编码的默认路径。
  * 线程安全：内部使用 mutex 保护 g_label_path 的写操作。
  *
- * @note 必须在任何 post_process_yolov8() 调用之前设置，否则使用默认路径。
- * @deprecated 多模型场景请使用 post_process_yolov8() 的 label_path 参数
- *             直接指定路径，该全局设置功能保留用于单模型简化场景。
+ * @note 必须在 Yolov8PostprocessWorkspace::initialize() 前设置。
+ * @deprecated 多模型场景请在 Yolov8PostprocessWorkspace::initialize()
+ *             中直接指定标签路径；该全局设置仅保留用于单模型兼容。
  */
 void post_process_set_label_path(const std::string& path);
 
 /**
  * @brief 强制重置标签缓存
  *
- * 清空内部标签缓存（g_label_cache），使下一个 post_process_yolov8()
- * 调用重新从磁盘加载标签文件。适用于运行中切换模型的场景。
+ * 清空内部标签缓存（g_label_cache），使下一个
+ * Yolov8PostprocessWorkspace::initialize() 重新从磁盘加载标签文件。
+ * 已初始化的 workspace 不受影响；切换模型时应创建或重新初始化工作区。
  *
  * 线程安全：内部使用 mutex 保护缓存的写操作。
  */
 void post_process_reset_labels();
+
+/**
+ * @brief 判断标签是否为占位/忽略类别。
+ *
+ * COCO/PPE 裁剪标签文件会把非目标类别写成 "ignore"。该函数供推理输出、
+ * ResultStore 和 OSD 共用，避免占位类别进入显示或事件链路。
+ */
+bool detection_label_is_ignored(const char* raw_name);
+
+/**
+ * @brief 按固定模型槽位清理检测结果。
+ *
+ * - model_slot=0: 仅保留 COCO/person 的 person(0)
+ * - model_slot=2: 仅保留 PPE 的 helmet(10) 与 safety-suit(15)
+ * - 其他槽位: 只移除 ignore/unknown/background 与非法框
+ */
+void sanitize_detection_group_for_model_slot(int model_slot,
+                                             detect_result_group_t* group);
 
 /**
  * @brief 后处理反初始化函数
@@ -138,7 +186,7 @@ void deinitPostProcess(int class_num);
  * @param[in] pad_y         letterbox 顶部/底部填充像素数
  * @param[out] group        检测结果组（NMS 后的最终输出）
  * @param[in] class_num     类别数量
- * @param[in] label_path    标签文件路径（可选，空字符串使用全局默认路径）
+ * @param[in,out] workspace 模型初始化时预分配的固定工作区
  * @return 0=成功, -1=参数无效（如 output_count < 6 或 class_num <= 0）
  *
  * YOLOv8 边框解码算法（DFL）：
@@ -163,6 +211,6 @@ int post_process_yolov8(const std::vector<void*>& outputs,
                         float pad_y,
                         detect_result_group_t* group,
                         int class_num,
-                        const std::string& label_path = "");
+                        Yolov8PostprocessWorkspace& workspace);
 
 #endif //_RKNN_ZERO_COPY_DEMO_POSTPROCESS_H_

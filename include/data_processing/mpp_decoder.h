@@ -21,6 +21,7 @@
  */
 
 #pragma once
+#include <atomic>            // std::atomic 用于无锁导出 MPP 缓冲区统计
 #include <cstring>           // 内存操作
 #include "mpp_frame.h"       // MppFrame 类型和操作：mpp_frame_get_buffer/mpp_frame_init 等
 #include "rk_mpi.h"          // Rockchip MPP 主接口：MppCtx/MppApi/MppCodingType 等核心类型
@@ -177,6 +178,26 @@ public:
      */
     int Reset();
 
+    size_t bufferGroupUsageBytes() const noexcept {
+        return buffer_group_usage_bytes_.load(std::memory_order_relaxed);
+    }
+
+    size_t bufferFrameSizeBytes() const noexcept {
+        return buffer_frame_size_bytes_.load(std::memory_order_relaxed);
+    }
+
+    uint32_t bufferLimit() const noexcept {
+        return buffer_limit_.load(std::memory_order_relaxed);
+    }
+
+    uint32_t allocatedBufferEstimate() const noexcept {
+        const size_t usage = bufferGroupUsageBytes();
+        const size_t frame_size = bufferFrameSizeBytes();
+        if (usage == 0 || frame_size == 0) return 0;
+        return static_cast<uint32_t>(
+            usage / frame_size + (usage % frame_size == 0 ? 0 : 1));
+    }
+
 private:
     MppParam mpp_param1 = NULL;                        ///< 预留的 MPP 参数指针
     RK_U32 need_split = 0;                             ///< 是否需要 MPP 内部帧分割：0=BSF已做NAL分割，1=MPP自行扫描起始码
@@ -193,4 +214,7 @@ private:
     void *userdata = NULL;                             ///< 用户自定义数据指针（回调透传）
     int id = 0;                                        ///< 解码器 ID（回调透传）
     std::mutex mtx;                                    ///< 互斥锁，保护多线程并发调用（当前用于保护 Init 和析构）
+    std::atomic<size_t> buffer_group_usage_bytes_{0};  ///< MPP 缓冲组当前已分配字节数快照
+    std::atomic<size_t> buffer_frame_size_bytes_{0};   ///< info-change 配置的单帧缓冲字节数
+    std::atomic<uint32_t> buffer_limit_{0};            ///< MPP 缓冲组配置的最大帧数
 };

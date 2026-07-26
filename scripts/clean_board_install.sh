@@ -13,16 +13,18 @@ APP_ROOT=/userdata/rk3568_inspection_terminal
 # --- 停止并禁用所有服务 ---
 # 2>/dev/null || true 确保服务不存在或已停止时不会因 set -e 而退出
 systemctl disable --now rk_video_ai.service 2>/dev/null || true
+systemctl disable --now rk3568_monitor.service 2>/dev/null || true
 systemctl disable --now rkaiq_3A.service 2>/dev/null || true
 systemctl disable --now mosquitto.service 2>/dev/null || true
 
 # --- 删除 systemd unit 和配置文件 ---
 rm -f /etc/systemd/system/rk_video_ai.service
 rm -f /etc/systemd/system/rkaiq_3A.service
+rm -f /etc/systemd/system/rk3568_monitor.service
 rm -f /etc/mosquitto/conf.d/rk3568.conf
 rm -f /etc/default/rk3568-inspection
 systemctl daemon-reload
-systemctl reset-failed rk_video_ai.service rkaiq_3A.service 2>/dev/null || true
+systemctl reset-failed rk_video_ai.service rkaiq_3A.service rk3568_monitor.service 2>/dev/null || true
 
 # --- 删除 /userdata 独立部署目录（含录像和 SQLite 数据）---
 rm -rf "$APP_ROOT"
@@ -31,7 +33,7 @@ rm -rf "$APP_ROOT"
 rm -rf /opt/rk3568_inspection_terminal
 
 # --- 清理历史平铺版 /opt 下的已知文件 ---
-rm -f /opt/bin/rk3568_inspection_terminal
+rm -f /opt/bin/rk3568_inspection_terminal /opt/bin/rk3568_monitor
 rm -f /opt/config/sensors.ini /opt/config/mosquitto.conf
 rm -f /opt/model/yolov8n_coco_int8.rknn
 rm -f /opt/model/yolov8n_fire_smoke_int8.rknn
@@ -43,7 +45,7 @@ rm -f /opt/scripts/install_board_services.sh
 rm -f /opt/scripts/board_hardware_status.sh
 rm -f /opt/docs/RK3568与WSL部署操作手册.md
 rm -f /opt/docs/事件预录制方案评估与实现说明.md
-rm -f /opt/systemd/rk_video_ai.service /opt/systemd/rkaiq_3A.service
+rm -f /opt/systemd/rk_video_ai.service /opt/systemd/rkaiq_3A.service /opt/systemd/rk3568_monitor.service
 rm -rf /opt/data/records /opt/data/sqlite
 
 # FFmpeg 旧版 .so 文件（含符号链接和带版本号的文件）

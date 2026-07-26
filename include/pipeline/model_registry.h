@@ -70,6 +70,7 @@ struct ModelRegistration {
     std::string version;
     std::string path;
     std::string label_path;
+    std::string sha256;
     int class_count = 0;
     float confidence_threshold = 0.0F;
     float nms_threshold = 0.0F;
@@ -79,6 +80,7 @@ struct ModelRegistryEntry {
     std::uint64_t registration_order = 0;
     std::uint32_t generation = 0;
     ModelRegistration registration;
+    std::string sha256;
     ModelContextState context_state = ModelContextState::Registered;
     std::vector<TensorDescriptor> inputs;
     std::vector<TensorDescriptor> outputs;
@@ -88,6 +90,15 @@ struct ModelRegistryEntry {
 class ModelRegistry {
 public:
     using EntryPtr = std::shared_ptr<const ModelRegistryEntry>;
+
+    static bool validateSha256(
+        const std::string& file_path,
+        const std::string& expected_sha256,
+        std::string* error = nullptr);
+
+    static std::string computeSha256(
+        const std::string& file_path,
+        std::string* error = nullptr);
 
     std::optional<ModelHandle> registerModel(
         const ModelRegistration& registration, std::string* error = nullptr);

@@ -23,14 +23,15 @@
 #include "data_processing/postprocess.h"
 
 #include <cmath>       // exp, fmax, fmin
+#include <cctype>      // std::isspace, std::tolower
 #include <cstdint>     // int8_t, int32_t
 #include <cstdio>      // printf
 #include <cstring>     // strncpy
 
 #include <algorithm>   // std::max, std::sort
 #include <fstream>     // std::ifstream（读取标签文件）
+#include <limits>      // std::numeric_limits
 #include <mutex>       // std::mutex（线程安全保护标签缓存）
-#include <set>         // std::set（提取唯一类别ID）
 #include <string>      // std::string, std::to_string
 #include <unordered_map> // std::unordered_map（标签缓存容器）
 #include <vector>      // std::vector（中间结果存储）
@@ -44,6 +45,103 @@
 static std::unordered_map<std::string, std::vector<std::string>> g_label_cache;
 static std::mutex g_labels_mutex;
 static std::string g_label_path = LABEL_NALE_TXT_PATH;
+
+static bool isIgnoredLabel(std::string label) {
+    while (!label.empty() &&
+           std::isspace(static_cast<unsigned char>(label.back()))) {
+        label.pop_back();
+    }
+    size_t first = 0;
+    while (first < label.size() &&
+           std::isspace(static_cast<unsigned char>(label[first]))) {
+        ++first;
+    }
+    if (first > 0) label.erase(0, first);
+    for (char& ch : label) {
+        ch = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return label.empty() ||
+           label == "ignore" ||
+           label == "ignored" ||
+           label == "unknown" ||
+           label == "background";
+}
+
+bool detection_label_is_ignored(const char* raw_name) {
+    if (!raw_name) return true;
+    return isIgnoredLabel(std::string(raw_name));
+}
+
+namespace {
+
+bool normalizedLabelEquals(const char* raw_name, const char* expected) {
+    if (!raw_name || !expected) return false;
+    std::string label(raw_name);
+    while (!label.empty() &&
+           std::isspace(static_cast<unsigned char>(label.back()))) {
+        label.pop_back();
+    }
+    size_t first = 0;
+    while (first < label.size() &&
+           std::isspace(static_cast<unsigned char>(label[first]))) {
+        ++first;
+    }
+    if (first > 0) label.erase(0, first);
+    for (char& ch : label) {
+        ch = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return label == expected;
+}
+
+bool validDetectionGeometry(const detect_result_t& item) {
+    return std::isfinite(item.prop) && item.prop > 0.0F &&
+           item.box.right > item.box.left &&
+           item.box.bottom > item.box.top;
+}
+
+bool keepForFixedModelSlot(int model_slot, const detect_result_t& item) {
+    if (!validDetectionGeometry(item) ||
+        detection_label_is_ignored(item.name)) {
+        return false;
+    }
+
+    if (model_slot == 0) {
+        return item.class_id == 0 &&
+               normalizedLabelEquals(item.name, "person");
+    }
+    if (model_slot == 2) {
+        return (item.class_id == 10 &&
+                normalizedLabelEquals(item.name, "helmet")) ||
+               (item.class_id == 15 &&
+                normalizedLabelEquals(item.name, "safety-suit"));
+    }
+
+    return true;
+}
+
+}  // namespace
+
+void sanitize_detection_group_for_model_slot(int model_slot,
+                                             detect_result_group_t* group) {
+    if (!group) return;
+    const int valid_count = std::clamp(group->count, 0, OBJ_NUMB_MAX_SIZE);
+    int kept = 0;
+    for (int index = 0; index < valid_count; ++index) {
+        if (!keepForFixedModelSlot(model_slot, group->results[index])) {
+            continue;
+        }
+        if (kept != index) {
+            group->results[kept] = group->results[index];
+        }
+        ++kept;
+    }
+    for (int index = kept; index < valid_count; ++index) {
+        group->results[index] = detect_result_t{};
+    }
+    group->count = kept;
+}
 
 /**
  * @brief 将浮点值限制在指定范围内
@@ -135,6 +233,113 @@ static std::vector<std::string> loadLabelsOnce(int class_num, const std::string&
     return labels;  // 返回副本
 }
 
+bool Yolov8PostprocessWorkspace::initialize(const rknn_tensor_attr* attrs,
+                                            int output_count,
+                                            int requested_class_count,
+                                            const std::string& label_path) {
+    initialized = false;
+    candidate_capacity = 0;
+    candidate_count = 0;
+    class_count = 0;
+    boxes.clear();
+    probabilities.clear();
+    classes.clear();
+    order.clear();
+    class_present.clear();
+    class_enabled.clear();
+    labels.clear();
+
+    if (!attrs || output_count < 6 || output_count % 3 != 0 ||
+        requested_class_count <= 0) {
+        return false;
+    }
+    const int outputs_per_branch = output_count / 3;
+    if (outputs_per_branch != 2 && outputs_per_branch != 3) return false;
+
+    constexpr size_t kMaxCandidateCount = 1024U * 1024U;
+    size_t total = 0;
+    for (int branch = 0; branch < 3; ++branch) {
+        const int box_index = branch * outputs_per_branch;
+        const int score_index = box_index + 1;
+        const auto& box = attrs[box_index];
+        const auto& score = attrs[score_index];
+        if (box.type != RKNN_TENSOR_INT8 || score.type != RKNN_TENSOR_INT8 ||
+            box.fmt != RKNN_TENSOR_NCHW || score.fmt != RKNN_TENSOR_NCHW ||
+            box.n_dims != 4 || score.n_dims != 4 ||
+            box.dims[0] != 1 || score.dims[0] != 1 ||
+            box.dims[1] == 0 || box.dims[1] % 4 != 0 ||
+            static_cast<int>(score.dims[1]) < requested_class_count ||
+            box.dims[2] == 0 || box.dims[3] == 0 ||
+            score.dims[2] != box.dims[2] || score.dims[3] != box.dims[3]) {
+            return false;
+        }
+        if (outputs_per_branch == 3) {
+            const auto& sum = attrs[box_index + 2];
+            if (sum.type != RKNN_TENSOR_INT8 || sum.fmt != RKNN_TENSOR_NCHW ||
+                sum.n_dims != 4 || sum.dims[0] != 1 || sum.dims[1] != 1 ||
+                sum.dims[2] != box.dims[2] || sum.dims[3] != box.dims[3]) {
+                return false;
+            }
+        }
+
+        const size_t grid_h = static_cast<size_t>(box.dims[2]);
+        const size_t grid_w = static_cast<size_t>(box.dims[3]);
+        if (grid_h > kMaxCandidateCount / grid_w) return false;
+        const size_t branch_count = grid_h * grid_w;
+        if (branch_count > kMaxCandidateCount - total) return false;
+        total += branch_count;
+    }
+    if (total == 0 ||
+        total > std::numeric_limits<size_t>::max() / 4U) {
+        return false;
+    }
+
+    try {
+        boxes.resize(total * 4U);
+        probabilities.resize(total);
+        classes.resize(total);
+        order.resize(total);
+        class_present.resize(static_cast<size_t>(requested_class_count));
+        labels = loadLabelsOnce(requested_class_count, label_path);
+        class_enabled.resize(static_cast<size_t>(requested_class_count));
+        for (int i = 0; i < requested_class_count; ++i) {
+            class_enabled[static_cast<size_t>(i)] =
+                !isIgnoredLabel(labels[static_cast<size_t>(i)]);
+        }
+    } catch (...) {
+        boxes.clear();
+        probabilities.clear();
+        classes.clear();
+        order.clear();
+        class_present.clear();
+        class_enabled.clear();
+        labels.clear();
+        return false;
+    }
+
+    candidate_capacity = total;
+    class_count = requested_class_count;
+    initialized = labels.size() >= static_cast<size_t>(requested_class_count);
+    return initialized;
+}
+
+void Yolov8PostprocessWorkspace::resetFrame() noexcept {
+    candidate_count = 0;
+    std::fill(class_present.begin(), class_present.end(), uint8_t{0});
+}
+
+bool Yolov8PostprocessWorkspace::validFor(int requested_class_count) const noexcept {
+    return initialized && requested_class_count == class_count &&
+           candidate_capacity > 0 &&
+           boxes.size() == candidate_capacity * 4U &&
+           probabilities.size() == candidate_capacity &&
+           classes.size() == candidate_capacity &&
+           order.size() == candidate_capacity &&
+           class_present.size() == static_cast<size_t>(class_count) &&
+           class_enabled.size() == static_cast<size_t>(class_count) &&
+           labels.size() >= static_cast<size_t>(class_count);
+}
+
 /**
  * @brief 计算两个边界框的交并比（IoU, Intersection over Union）
  *
@@ -193,7 +398,8 @@ static float CalculateOverlap(float xmin0, float ymin0, float xmax0, float ymax0
  * @param threshold        IoU 阈值：超过此值即抑制较低置信度的框
  * @return 0=成功
  */
-static int nms(int validCount, std::vector<float> &outputLocations, std::vector<int> classIds,
+static int nms(int validCount, std::vector<float> &outputLocations,
+               const std::vector<int>& classIds,
                std::vector<int> &order, int filterId, float threshold)
 {
     // 遍历所有候选框（按置信度降序）
@@ -432,21 +638,21 @@ int post_process_yolov8(const std::vector<void*>& outputs,
                         float pad_y,
                         detect_result_group_t* group,
                         int class_num,
-                        const std::string& label_path) {
+                        Yolov8PostprocessWorkspace& workspace) {
     // 参数有效性校验：output_count 必须 >= 6（至少2张量×3分支）且为3的倍数
-    if (!attrs || !group || output_count < 6 || output_count % 3 != 0 ||
+    if (!group) return -1;
+    *group = detect_result_group_t{};
+    if (!attrs || output_count < 6 || output_count % 3 != 0 ||
         static_cast<int>(outputs.size()) < output_count || class_num <= 0 ||
         model_in_h <= 0 || model_in_w <= 0 || scale_w <= 0.0F || scale_h <= 0.0F ||
         pad_x < 0.0F || pad_y < 0.0F || pad_x * 2.0F >= model_in_w ||
-        pad_y * 2.0F >= model_in_h) return -1;
+        pad_y * 2.0F >= model_in_h || !workspace.validFor(class_num)) return -1;
 
-    // 加载标签
-    std::vector<std::string> labels = loadLabelsOnce(class_num, label_path);
-
-    // === 中间结果容器 ===
-    std::vector<float> boxes;        // 边界框坐标（每框4个float：x, y, w, h）
-    std::vector<float> probabilities; // 置信度（最佳类别的分数）
-    std::vector<int> classes;         // 类别ID
+    workspace.resetFrame();
+    auto& boxes = workspace.boxes;
+    auto& probabilities = workspace.probabilities;
+    auto& classes = workspace.classes;
+    auto& order = workspace.order;
 
     // YOLOv8 输出分为 branches=3 个分支（对应3个下采样步长）
     const int outputs_per_branch = output_count / 3;  // 每个分支的张量数量（2或3）
@@ -520,6 +726,7 @@ int post_process_yolov8(const std::vector<void*>& outputs,
                 // 遍历所有 class_num 个通道中的类别分数
                 for (int c = 0; c < class_num; ++c)
                 {
+                    if (workspace.class_enabled[static_cast<size_t>(c)] == 0) continue;
                     const float score = deqnt_affine_to_f32(
                         score_data[c * grid_stride + position], score_attr.zp, score_attr.scale);
                     if (score > best_score)
@@ -549,31 +756,33 @@ int post_process_yolov8(const std::vector<void*>& outputs,
                 const float y2 = (y + 0.5F + distance[3]) * stride_y;
 
                 // 存储为 (x, y, w, h) 格式（与标准 NMS 函数接口兼容）
-                boxes.insert(boxes.end(), {x1, y1, x2 - x1, y2 - y1});
-                probabilities.push_back(best_score);
-                classes.push_back(best_class);
+                if (workspace.candidate_count >= workspace.candidate_capacity) return -1;
+                const size_t candidate = workspace.candidate_count++;
+                boxes[candidate * 4U] = x1;
+                boxes[candidate * 4U + 1U] = y1;
+                boxes[candidate * 4U + 2U] = x2 - x1;
+                boxes[candidate * 4U + 3U] = y2 - y1;
+                probabilities[candidate] = best_score;
+                classes[candidate] = best_class;
+                workspace.class_present[static_cast<size_t>(best_class)] = 1;
             }
         }
     }
 
     // === 排序与逐类别 NMS ===
-    const int valid_count = static_cast<int>(probabilities.size());
+    const int valid_count = static_cast<int>(workspace.candidate_count);
     group->count = 0;
     if (valid_count == 0) return 0;  // 无候选框，直接返回
 
     // 创建并初始化排序索引数组
-    std::vector<int> order(static_cast<size_t>(valid_count));
     for (int i = 0; i < valid_count; ++i) order[i] = i;
 
     // 按置信度降序排序
     quick_sort_indice_inverse(probabilities, 0, valid_count - 1, order);
 
-    // 提取所有唯一类别ID
-    std::set<int> class_set(classes.begin(), classes.end());
-
     // 逐类别执行 NMS，避免不同类别的重叠目标互相抑制
-    for (const int class_id : class_set)
-    {
+    for (int class_id = 0; class_id < class_num; ++class_id) {
+        if (workspace.class_present[static_cast<size_t>(class_id)] == 0) continue;
         nms(valid_count, boxes, classes, order, class_id, nms_threshold);
     }
 
@@ -583,7 +792,14 @@ int post_process_yolov8(const std::vector<void*>& outputs,
         if (order[i] < 0) continue;  // 跳过被 NMS 抑制的框
 
         const int index = order[i];
-        auto& result = group->results[group->count++];  // 获取下一个结果槽位并递增计数
+        const int id = classes[index];
+        const std::string& result_name =
+            (id >= 0 && static_cast<size_t>(id) < workspace.labels.size())
+                ? workspace.labels[static_cast<size_t>(id)]
+                : workspace.labels.front();
+        if (isIgnoredLabel(result_name)) continue;
+
+        auto& result = group->results[group->count];  // 获取下一个结果槽位
 
         // 提取边界框坐标（模型输入空间）
         const float x1 = boxes[index * 4];
@@ -608,15 +824,12 @@ int post_process_yolov8(const std::vector<void*>& outputs,
         result.box.bottom = static_cast<int>(clamp(y2 - pad_y, 0, content_h) / scale_h);
 
         result.class_id = classes[index];
-        result.prop = probabilities[i];
+        result.prop = probabilities[index];
 
         // 设置类别名称（与 post_process 相同的逻辑）
-        const int id = classes[index];
-        const std::string fallback_name = "class_" + std::to_string(id);
-        const std::string& result_name =
-            (id >= 0 && static_cast<size_t>(id) < labels.size()) ? labels[id] : fallback_name;
         strncpy(result.name, result_name.c_str(), OBJ_NAME_MAX_SIZE - 1);
         result.name[OBJ_NAME_MAX_SIZE - 1] = '\0';  // 强制终止符
+        ++group->count;
     }
     return 0;
 }

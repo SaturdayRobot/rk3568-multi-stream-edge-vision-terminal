@@ -14,16 +14,22 @@
 //   视频管线 -> 推理服务 -> 分发器 -> 温控 -> MQTT -> 存储
 // =============================================================================
 
-#include <cstdint>
+#include <array>
 #include <memory>
 #include <string>
 
 #include "app/inference_result_dispatcher.h"
 #include "network/data_upload/mqtt_uploader.h"
 #include "monitoring/board_status_collector.h"
+#include "monitoring/health_supervisor.h"
+#include "monitoring/metrics_collector.h"
 #include "pipeline/frame_hub.h"
+#include "pipeline/inference_scheduler.h"     // SCH-012~017: 集中调度器
 #include "pipeline/inference_service.h"
 #include "pipeline/mosaic_stream_pipeline.h"
+#include "pipeline/npu_inference_worker.h"    // SCH-012~017: NPU Worker
+#include "pipeline/result_store.h"             // SCH-004: 中央结果存储
+#include "pipeline/six_stream_inference_verifier.h"  // 六路推理验证器
 #include "pipeline/v4l2_camera_pipeline.h"
 #include "pipeline/visible_rtsp_pipeline.h"
 #include "storage/sqlite_store.h"
@@ -53,10 +59,17 @@ struct AppContext {
     // ---- 帧汇聚与推理 ----
     std::shared_ptr<pipeline::FrameHub> frame_hub;                // 多路帧中转站
     std::shared_ptr<pipeline::InferenceService> inference_service; // 全局共享 NPU 推理引擎
+    // ---- 调度器与 Worker（SCH-012~017）----
+    std::unique_ptr<pipeline::InferenceScheduler> inference_scheduler;  // 集中调度器
+    std::unique_ptr<pipeline::NpuInferenceWorker> inference_worker;    // NPU Worker
+    std::shared_ptr<pipeline::ResultStore> result_store;               // SCH-004: 中央结果存储
+    pipeline::SixStreamInferenceVerifier stream_verifier;               // 六路独立计数验证器
 
     // ---- 视频管线 ----
-    pipeline::VisibleRtspPipelineConfig external_rtsp_cfg;
-    std::unique_ptr<pipeline::VisibleRtspPipeline> external_rtsp_pipeline;  // A路：RTSP拉流+推理
+    std::array<pipeline::VisibleRtspPipelineConfig,
+               pipeline::kExternalRtspSourceCount> external_rtsp_cfgs;
+    std::array<std::unique_ptr<pipeline::VisibleRtspPipeline>,
+               pipeline::kExternalRtspSourceCount> external_rtsp_pipelines; // 5路 Windows RTSP
 
     pipeline::V4l2CameraConfig imx415_cfg;
     std::unique_ptr<pipeline::V4l2CameraPipeline> imx415_pipeline;          // B路：IMX415采集+推理
@@ -67,6 +80,12 @@ struct AppContext {
     // ---- NPU 温控 ----
     // 通过 sysfs 读取 thermal_zone 温度，分级触发降频策略，注入 InferenceService 形成热保护闭环
     utils::NpuThermalManager thermal_manager;
+
+    // ---- 统一健康监控 ----
+    monitoring::HealthSupervisor health_supervisor;
+
+    // ---- 指标收集器 ----
+    monitoring::MetricsCollector metrics_collector;
 };
 
 // =============================================================================
@@ -87,6 +106,9 @@ private:
 
     // ---- 推理服务 ----
     static void initInferenceService(AppContext& context, const std::string& cfg_path);
+
+    // ---- 调度器与 Worker（SCH-012~017）----
+    static bool initInferenceSchedulerAndWorker(AppContext& context);
 
     // ---- 视频管线（模板方法：支持注入推理写入器闭包） ----
     template<typename InferenceWriter>

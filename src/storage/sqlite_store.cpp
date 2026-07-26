@@ -6,6 +6,7 @@
 #include <filesystem>   // 目录遍历、文件清理操作
 #include <iomanip>      // 流格式控制
 #include <iostream>     // 控制台错误输出
+#include <limits>       // std::numeric_limits
 #include <sstream>      // 字符串流（路径拼接、JSON 构建）
 
 #ifdef HAVE_SQLITE3
@@ -79,6 +80,12 @@ bool SqliteStore::loadFromIni(const std::string& path, StorageConfig& out) {
     // 写入聚合与刷新策略配置
     out.write_batch_size = cfg.getInt("storage", "write_batch_size", 50);      // 批量大小阈值
     out.write_flush_ms = cfg.getInt("storage", "write_flush_ms", 1000);        // 刷新间隔
+    out.write_queue_capacity =
+        cfg.getInt("storage", "write_queue_capacity", 256);
+    out.write_queue_max_kb =
+        cfg.getInt("storage", "write_queue_max_kb", 4096);
+    out.write_record_max_kb =
+        cfg.getInt("storage", "write_record_max_kb", 256);
     out.flush_before_fetch = cfg.getBool("storage", "flush_before_fetch", false); // 拉取前刷盘
     out.flush_before_mark = cfg.getBool("storage", "flush_before_mark", false);   // 标记前刷盘
     out.mark_update_chunk_size = cfg.getInt("storage", "mark_update_chunk_size", 64); // 回写分块大小
@@ -95,7 +102,23 @@ bool SqliteStore::loadFromIni(const std::string& path, StorageConfig& out) {
 // 参数 config: 存储配置
 // 返回值: true=初始化成功，false=失败
 bool SqliteStore::initialize(const StorageConfig& config) {
+    accepting_writes_.store(false, std::memory_order_release);
     config_ = config; // 缓存配置供后续使用
+    config_.write_queue_capacity = std::clamp(
+        config_.write_queue_capacity, 1,
+        static_cast<int>(kMaxBufferedWrites));
+    config_.write_queue_max_kb = std::clamp(
+        config_.write_queue_max_kb, 1, kMaxWriteQueueKb);
+    config_.write_record_max_kb = std::clamp(
+        config_.write_record_max_kb, 1,
+        std::min(kMaxWriteRecordKb, config_.write_queue_max_kb));
+    {
+        std::lock_guard<std::mutex> wlock(write_buf_mutex_);
+        write_queue_.reset(
+            static_cast<std::size_t>(config_.write_queue_capacity),
+            static_cast<std::size_t>(config_.write_queue_max_kb) * 1024U);
+        last_flush_ms_ = nowMs();
+    }
     if (!config_.enable) {
         // 未启用存储时也返回成功，便于上层统一流程（外部调用方无需检查 enable 状态）
         return true;
@@ -120,24 +143,25 @@ bool SqliteStore::initialize(const StorageConfig& config) {
         return false; // 数据库打开失败
     }
 
-    // 清理内存中的待写队列（避免上次异常退出残留数据被重复写入）并记录刷新时刻
-    {
-        std::lock_guard<std::mutex> wlock(write_buf_mutex_);
-        pending_writes_.clear();          // 清空写缓冲区
-        last_flush_ms_ = nowMs();         // 重置上次刷盘时间
-    }
     // 按保留天数清理过期的旧数据库文件
     cleanupOldFiles();
+    accepting_writes_.store(true, std::memory_order_release);
     return true;
 #endif
 }
 
 // 关闭数据库连接：强制刷盘、执行 WAL 检查点、关闭 SQLite 句柄
 void SqliteStore::close() {
+    accepting_writes_.store(false, std::memory_order_release);
 #ifdef HAVE_SQLITE3
     std::lock_guard<std::mutex> lock(db_mutex_);
-    // 强制刷新所有未写入的缓冲数据（force=true 忽略阈值条件）
-    flushPendingLocked(true);
+    while (true) {
+        {
+            std::lock_guard<std::mutex> wlock(write_buf_mutex_);
+            if (write_queue_.empty()) break;
+        }
+        if (!flushPendingLocked(true)) break;
+    }
     if (db_) {
         // 关闭数据库连接
         // P2-3 修复：db_ 已改为 sqlite3* 类型，无需强制转换
@@ -145,13 +169,16 @@ void SqliteStore::close() {
         db_ = nullptr;      // 防止悬空指针
     }
 #endif
+    std::lock_guard<std::mutex> wlock(write_buf_mutex_);
+    write_queue_.discardAll();
 }
 
 // 插入推理统计记录：将 InferenceStats 序列化为 JSON 后存入 upload_queue
 // 参数 stats: 推理统计数据结构体（包含各检测计数和推理执行状态）
 // 返回值: true=成功写入缓冲，false=失败或存储未启用
 bool SqliteStore::insertInferenceStats(const InferenceStats& stats) {
-    if (!config_.enable) {
+    if (!config_.enable ||
+        !accepting_writes_.load(std::memory_order_acquire)) {
         return false; // 存储未启用
     }
 
@@ -183,7 +210,8 @@ bool SqliteStore::insertInferenceStats(const InferenceStats& stats) {
 bool SqliteStore::insertRawRecord(const std::string& type,
                                   std::int64_t ts_ms,
                                   const std::string& payload) {
-    if (!config_.enable) {
+    if (!config_.enable ||
+        !accepting_writes_.load(std::memory_order_acquire)) {
         return false; // 存储未启用
     }
     if (type.empty() || payload.empty()) {
@@ -503,7 +531,15 @@ SqliteStore::RuntimeStats SqliteStore::runtimeStats() const {
     RuntimeStats stats;
     stats.last_flush_us = last_flush_us_.load(std::memory_order_relaxed);   // 最近刷盘耗时
     stats.flush_count = flush_count_.load(std::memory_order_relaxed);       // 累计刷盘次数
+    stats.flush_failures = flush_failures_.load(std::memory_order_relaxed);
     stats.mark_count = mark_count_.load(std::memory_order_relaxed);         // 累计标记条数
+    {
+        std::lock_guard<std::mutex> lock(write_buf_mutex_);
+        stats.queued_writes = write_queue_.size();
+        stats.queued_write_bytes = write_queue_.queuedBytes();
+        stats.rejected_writes = write_queue_.rejectedCount();
+        stats.rejected_write_bytes = write_queue_.rejectedBytes();
+    }
     return stats;
 }
 
@@ -695,7 +731,7 @@ std::int64_t SqliteStore::nowMs() const {
 }
 
 // 插入单条记录的内部实现（快速路径 + 慢路径的分层设计）
-// 快速路径：仅持有写缓冲锁，将数据推入 pending_writes_
+// 快速路径：仅持有写缓冲锁，将数据推入固定容量 write_queue_
 // 慢路径：当缓冲区达到批量阈值或时间阈值时，获取数据库锁并执行批量写入
 // 参数 type: 记录类型
 // 参数 ts_ms: 事件时间戳（毫秒）
@@ -705,36 +741,47 @@ bool SqliteStore::insertRecord(const std::string& type, std::int64_t ts_ms, cons
 #ifndef HAVE_SQLITE3
     return false; // SQLite3 不可用
 #else
+    if (!accepting_writes_.load(std::memory_order_acquire)) return false;
+    if (type.size() > std::numeric_limits<std::size_t>::max() - payload.size()) {
+        std::lock_guard<std::mutex> wlock(write_buf_mutex_);
+        write_queue_.reject(std::numeric_limits<std::size_t>::max());
+        return false;
+    }
+    const std::size_t record_bytes = type.size() + payload.size();
+    const std::size_t record_max_bytes =
+        static_cast<std::size_t>(config_.write_record_max_kb) * 1024U;
+
     // ==================== 阶段 1: 快速路径（仅持有写缓冲锁） ====================
     bool need_flush = false;     // 是否需要触发刷盘
-    bool need_day_switch = false; // 是否需要切换数据库（跨天）
     {
         std::lock_guard<std::mutex> wlock(write_buf_mutex_); // 仅获取写缓冲锁，不阻塞数据库查询
+        // close() 可能在外层原子检查之后开始，锁内必须再次确认。
+        if (!accepting_writes_.load(std::memory_order_relaxed)) {
+            write_queue_.reject(record_bytes);
+            return false;
+        }
+        if (record_bytes > record_max_bytes) {
+            write_queue_.reject(record_bytes);
+            return false;
+        }
+        if (!write_queue_.tryEmplace(
+                record_bytes, type, ts_ms, payload)) {
+            return false; // 满载拒绝最新记录，已入队记录和重试批次不被覆盖
+        }
 
-        // 检查是否跨天：如果已存在缓冲数据且新记录日期与当前数据库日期不同，
-        // 需要先刷盘再切换数据库
-        const std::string day = toDayString(ts_ms);
-        need_day_switch = !current_day_.empty() && day != current_day_ && !pending_writes_.empty();
-
-        // 将记录推入写缓冲队列
-        PendingWrite rec;
-        rec.type = type;
-        rec.ts_ms = ts_ms;
-        rec.payload = payload;
-        pending_writes_.push_back(std::move(rec));
-
-        // 检查是否达到刷盘触发条件（三选一）：
+        // 检查是否达到刷盘触发条件：
         //   1. 缓冲区大小 >= write_batch_size（批量阈值）
         //   2. 距上次刷盘时间 >= write_flush_ms（时间阈值）
-        //   3. 需要跨天切库（跨天场景强制刷盘）
+        //   3. 存在上次失败后保留的重试批次
         const int batch_size = (config_.write_batch_size > 0) ? config_.write_batch_size : 1;
         const std::int64_t now_ms = nowMs();
-        const bool size_reached = static_cast<int>(pending_writes_.size()) >= batch_size; // 数量条件
+        const bool size_reached =
+            static_cast<int>(write_queue_.pendingSize()) >= batch_size;
         const bool time_reached =
             (config_.write_flush_ms <= 0) ||        // 时间阈值未设置（<=0 视为总是满足）
             (last_flush_ms_ <= 0) ||                // 尚未记录首次刷新时间
             ((now_ms - last_flush_ms_) >= config_.write_flush_ms); // 距上次刷新已超时
-        need_flush = need_day_switch || size_reached || time_reached; // 任一条件满足则需刷盘
+        need_flush = write_queue_.hasFlushBatch() || size_reached || time_reached;
     }
 
     // ==================== 阶段 2: 慢路径（需要时获取数据库锁） ====================
@@ -744,16 +791,10 @@ bool SqliteStore::insertRecord(const std::string& type, std::int64_t ts_ms, cons
 
     // 获取数据库锁执行批量写入
     std::lock_guard<std::mutex> dlock(db_mutex_);
-    // 确保目标日期的数据库已打开（可能在快速路径中检测到跨天）
-    if (!openForTimestamp(ts_ms)) {
-        return false;
-    }
-    // 如果刚发生了跨天切库，顺便清理旧文件
-    if (need_day_switch) {
-        cleanupOldFiles();
-    }
-    // 执行批量刷盘操作（force=true 强制写入）
-    return flushPendingLocked(true);
+    // 记录已被固定池接收；刷盘失败会保留批次并通过 flush_failures 上报。
+    // 此处仍返回 true，避免调用方误以为未接收而重试生成重复记录。
+    (void)flushPendingLocked(true);
+    return true;
 #endif
 }
 
@@ -765,49 +806,66 @@ bool SqliteStore::flushPendingLocked(bool force) {
 #ifndef HAVE_SQLITE3
     return false;
 #else
-    // 注意：调用方必须已持有 db_mutex_
-    // 这里获取 write_buf_mutex_ 来排空缓冲区（双锁设计：先 db_mutex_ 再 write_buf_mutex_）
-    std::vector<PendingWrite> batch;
+    std::size_t batch_size_to_flush = 0;
+    std::int64_t batch_first_ts_ms = 0;
     {
         std::lock_guard<std::mutex> wlock(write_buf_mutex_);
 
-        if (pending_writes_.empty()) {
+        if (write_queue_.empty()) {
             return true; // 缓冲区为空，无需操作
         }
 
         // 再次计算是否达到批量写入条件（防止在获取 db_mutex_ 期间条件已变化）
         const int batch_size = (config_.write_batch_size > 0) ? config_.write_batch_size : 1;
         const std::int64_t now_ms = nowMs();
-        const bool size_reached = static_cast<int>(pending_writes_.size()) >= batch_size; // 数量条件
+        const bool size_reached =
+            static_cast<int>(write_queue_.pendingSize()) >= batch_size;
         const bool time_reached =
             (config_.write_flush_ms <= 0) ||
             (last_flush_ms_ <= 0) ||
             ((now_ms - last_flush_ms_) >= config_.write_flush_ms); // 时间条件
 
         // 非强制刷盘且未达到触发条件时直接返回（已经在锁内再次确认）
-        if (!force && !size_reached && !time_reached) {
+        if (!force && !write_queue_.hasFlushBatch() &&
+            !size_reached && !time_reached) {
             return true;
         }
 
-        // 原子交换：将缓冲区全部移出到本地 batch，清空 pending_writes_
-        // 这样在后续写入过程中，新的 insertRecord 调用可以继续向新的缓冲区推入数据
-        batch.swap(pending_writes_);
+        // 固定双缓冲：失败批次保持原位重试；新批次不得跨日混写。
+        if (!write_queue_.hasFlushBatch()) {
+            const std::string first_day =
+                toDayString(write_queue_.pendingAt(0).ts_ms);
+            std::size_t same_day_count = 1;
+            while (same_day_count < write_queue_.pendingSize() &&
+                   toDayString(write_queue_.pendingAt(same_day_count).ts_ms) ==
+                       first_day) {
+                ++same_day_count;
+            }
+            if (!write_queue_.prepareFlush(same_day_count)) return true;
+        }
+        batch_size_to_flush = write_queue_.flushSize();
+        batch_first_ts_ms = write_queue_.flushAt(0).ts_ms;
         last_flush_ms_ = nowMs(); // 更新上次刷盘时间
     }
 
     const auto flush_begin = std::chrono::steady_clock::now(); // 记录刷盘开始时间（用于耗时统计）
+    const auto fail = [this]() {
+        flush_failures_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
 
-    // 确保数据库已打开（如果因为某种原因关闭了，用 batch 中首条记录的时间戳重试打开）
-    if (!db_) {
-        if (!openForTimestamp(batch.front().ts_ms)) {
-            return false;
-        }
+    // 总是按批次首条记录选择日库，失败批次重试时不会写入错误日期。
+    const std::string batch_day = toDayString(batch_first_ts_ms);
+    const bool day_switch = !current_day_.empty() && batch_day != current_day_;
+    if (!openForTimestamp(batch_first_ts_ms)) {
+        return fail();
     }
+    if (day_switch) cleanupOldFiles();
 
     // 开启即时事务（IMMEDIATE：立即获取写锁，防止死锁）
     // 使用事务批量写入可以大幅提升性能（减少 fsync 次数）
     if (sqlite3_exec(db_, "BEGIN IMMEDIATE TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) {
-        return false;
+        return fail();
     }
 
     // 准备 INSERT SQL 语句
@@ -819,12 +877,13 @@ bool SqliteStore::flushPendingLocked(bool force) {
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
         sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr); // SQL 编译失败，回滚事务
-        return false;
+        return fail();
     }
 
     // 逐条绑定参数并执行插入
     bool ok = true;
-    for (const PendingWrite& rec : batch) {
+    for (std::size_t index = 0; index < batch_size_to_flush; ++index) {
+        const PendingWrite& rec = write_queue_.flushAt(index);
         sqlite3_reset(stmt);           // 重置语句状态（必须在 sqlite3_clear_bindings 之前）
         sqlite3_clear_bindings(stmt);  // 清除之前的参数绑定
 
@@ -847,7 +906,11 @@ bool SqliteStore::flushPendingLocked(bool force) {
         // 提交事务：将缓冲区的所有数据一次性持久化到数据库
         if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
             sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr); // COMMIT 失败时回滚
-            return false;
+            return fail();
+        }
+        {
+            std::lock_guard<std::mutex> wlock(write_buf_mutex_);
+            write_queue_.commitFlush();
         }
         // 统计刷盘耗时（微秒）和次数（用于运行时监控）
         const auto flush_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -857,9 +920,9 @@ bool SqliteStore::flushPendingLocked(bool force) {
         return true;
     }
 
-    // 插入失败，回滚事务（数据会丢失，但 pending_writes_ 已在 swap 时排空）
+    // 插入失败时保留固定 flushing 批次，下次调用优先重试。
     sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
-    return false;
+    return fail();
 #endif
 }
 

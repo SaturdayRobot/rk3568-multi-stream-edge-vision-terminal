@@ -14,7 +14,6 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
-#include <limits>
 #include <mutex>
 #include "rga.h"
 #include "im2d.h"
@@ -22,6 +21,8 @@
 #include "rknn_api.h"
 #include "data_processing/postprocess.h"
 #include "pipeline/rga_preprocessor.h"
+#include "utils/rknn_bound_input_plan.hpp"
+#include "utils/rknn_preallocated_outputs.hpp"
 #include "opencv2/core/core.hpp"
 #include "opencv2/imgproc.hpp"
 
@@ -61,7 +62,6 @@ private:
     rknn_input_output_num io_num;    // 输入输出数量
     rknn_tensor_attr *input_attrs = nullptr;   // 输入属性
     rknn_tensor_attr *output_attrs = nullptr;  // 输出属性
-    rknn_input inputs[1];            // 输入数据
     int ret = 0;                     // 返回值
     int channel = 3;                 // 通道数
     int width = 0;                   // 宽度
@@ -83,6 +83,8 @@ private:
     rknn_tensor_mem* input_mem_ = nullptr;      // RKNN 分配、RGA/NPU 共享的输入 DMA-BUF
     rknn_tensor_attr bound_input_attr_{};       // rknn_set_io_mem 实际绑定的外部输入属性
     rknn_tensor_attr native_input_attr_{};      // NPU 原生输入属性（用于诊断/约束检查）
+    utils::RknnPreallocatedOutputs output_buffers_; // outputs_get 调用方固定输出缓冲
+    Yolov8PostprocessWorkspace postprocess_workspace_; // 模型级固定后处理工作区
     int input_wstride_ = 0;                     // RGB 输入像素步长（不是字节数）
     int input_hstride_ = 0;
     bool zero_copy_input_ready_ = false;
@@ -118,7 +120,9 @@ public:
     int prepareFromFd(int src_fd, int src_width, int src_height,
                       int src_stride, int src_height_stride,
                       size_t src_buffer_size,
-                      pipeline::RgaPixelFormat src_format = pipeline::RgaPixelFormat::NV12);
+                      pipeline::RgaPixelFormat src_format = pipeline::RgaPixelFormat::NV12,
+                      int rotation = 0,
+                      pipeline::RgaColorSpace color_space = pipeline::RgaColorSpace::Bt709Limited);
     int inferPrepared(detect_result_group_t &detect_result_group,
                       std::mutex* npu_mutex = nullptr);
 
@@ -159,8 +163,19 @@ public:
      * rknn_init 失败时 input_attrs 会被设为 nullptr，
      * 此方法供上层（如 InferenceService）在构造后验证有效性。
      */
-    bool isValid() const { return rkModel != 0 && input_attrs != nullptr && output_attrs != nullptr; }
+    bool isValid() const {
+        return rkModel != 0 && input_attrs != nullptr && output_attrs != nullptr &&
+               zero_copy_input_ready_ && input_mem_ != nullptr &&
+               output_buffers_.valid() && postprocess_workspace_.validFor(class_num);
+    }
     bool supportsFdInput() const { return isValid() && fd_hw_path_ready_ && zero_copy_input_ready_; }
+    bool copyTensorAttributes(std::vector<rknn_tensor_attr>& input,
+                              std::vector<rknn_tensor_attr>& output) const {
+        if (!isValid() || io_num.n_input == 0 || io_num.n_output == 0) return false;
+        input.assign(input_attrs, input_attrs + io_num.n_input);
+        output.assign(output_attrs, output_attrs + io_num.n_output);
+        return true;
+    }
 
     /**
      * @brief 构造函数
@@ -358,14 +373,43 @@ rknn_lite::rknn_lite(char *model_name, int n, int class_num, int id,
         rkModel = 0;
         return;
     }
-    // 9：输入参数配置
-    memset(inputs, 0, sizeof(inputs));//初始化输入数据
-    inputs[0].index = 0;//设置输入张量的索引
-    inputs[0].type = RKNN_TENSOR_UINT8;//设置输入张量的数据类型为无符号整数
-    inputs[0].size = width * height * channel;//设置输入张量的大小
-    inputs[0].fmt = RKNN_TENSOR_NHWC;//设置输入张量的格式为NHWC
-    inputs[0].pass_through = 0;//设置输入张量是否通过NPU处理，0表示不通过
-    // 10：初始化 RGA 硬件加速预处理器（BGR→RGB + resize）
+    // 第一阶段输出预分配使用 documented rknn_outputs_get(is_prealloc=1)
+    // ABI。普通 OUTPUT_ATTR 描述的是后处理消费的 INT8/NCHW 布局；为每个
+    // tensor 取 max(size,size_with_stride)，只在模型 context 初始化时申请。
+    if (!output_buffers_.initialize(output_attrs, io_num.n_output, false))
+    {
+        fprintf(stderr,
+                "[rknn_lite] model id=%d: output preallocation failed count=%u\n",
+                id, io_num.n_output);
+        delete[] input_attrs;
+        delete[] output_attrs;
+        input_attrs = nullptr;
+        output_attrs = nullptr;
+        rknn_destroy(rkModel);
+        rkModel = 0;
+        return;
+    }
+    fprintf(stderr,
+            "[rknn_lite] model id=%d: preallocated %u outputs in %zu bytes\n",
+            id, output_buffers_.count(), output_buffers_.allocationBytes());
+    if (!postprocess_workspace_.initialize(
+            output_attrs, io_num.n_output, class_num, label_path_))
+    {
+        fprintf(stderr,
+                "[rknn_lite] model id=%d: postprocess workspace allocation failed\n",
+                id);
+        delete[] input_attrs;
+        delete[] output_attrs;
+        input_attrs = nullptr;
+        output_attrs = nullptr;
+        rknn_destroy(rkModel);
+        rkModel = 0;
+        return;
+    }
+    fprintf(stderr,
+            "[rknn_lite] model id=%d: postprocess workspace candidates=%zu\n",
+            id, postprocess_workspace_.candidate_capacity);
+    // 9：初始化 RGA 硬件加速预处理器（BGR→RGB + resize）
     {
         pipeline::RgaPreprocessConfig rga_cfg;
         rga_cfg.use_rga = true;   // 逐步恢复RGA：仅Mat预处理
@@ -395,13 +439,15 @@ rknn_lite::rknn_lite(char *model_name, int n, int class_num, int id,
     // 预分配RGA输出缓冲区（模型输入尺寸），避免每帧堆分配
     rga_output_buf_.create(height, width, CV_8UC3);
 
-    // 绑定一块由 RKNN 分配的 DMA-BUF。绑定失败不影响传统 Mat 路径，但会禁用
-    // FD 直通，避免悄悄回退到带 CPU 拷贝的伪零拷贝路径。
+    // 每个模型必须绑定唯一固定输入 DMA-BUF。失败时模型保持 invalid，
+    // 上层启动事务会回滚，禁止稳态退回 rknn_inputs_set 的动态兼容路径。
     zero_copy_input_ready_ = initializeBoundInput();
     fd_hw_path_ready_ = fd_hw_path_ready_ && zero_copy_input_ready_;
     if (!zero_copy_input_ready_)
     {
-        fprintf(stderr, "[rknn_lite] model id=%d: RKNN bound input unavailable; FD path disabled.\n", id);
+        fprintf(stderr,
+                "[rknn_lite] model id=%d: fixed RKNN input binding failed; model invalid.\n",
+                id);
     }
 }
 
@@ -460,37 +506,38 @@ bool rknn_lite::initializeBoundInput()
                 native_input_attr_.size_with_stride);
     }
 
+    utils::RknnBoundInputPlan plan;
+    if (!utils::makeRknnBoundInputPlan(
+            input_attrs[0], width, height, channel, plan))
+    {
+        return false;
+    }
+
     bound_input_attr_ = input_attrs[0];
     bound_input_attr_.index = 0;
     bound_input_attr_.type = RKNN_TENSOR_UINT8;
     bound_input_attr_.fmt = RKNN_TENSOR_NHWC;
     bound_input_attr_.pass_through = 0;  // runtime 按模型属性完成必要的量化/布局转换
-    input_wstride_ = input_attrs[0].w_stride > 0
-        ? static_cast<int>(input_attrs[0].w_stride) : width;
-    input_hstride_ = height;
-    if (input_wstride_ < width) return false;
+    input_wstride_ = static_cast<int>(plan.width_stride);
+    input_hstride_ = static_cast<int>(plan.height_stride);
+    bound_input_attr_.w_stride = plan.width_stride;
+    bound_input_attr_.h_stride = plan.height_stride;
+    bound_input_attr_.size = plan.logical_bytes;
+    bound_input_attr_.size_with_stride = plan.allocation_bytes;
 
-    const uint64_t required_size = static_cast<uint64_t>(input_wstride_) *
-                                   input_hstride_ * channel;
-    if (required_size == 0 || required_size > std::numeric_limits<uint32_t>::max())
-    {
-        return false;
-    }
-    const uint32_t allocation_size = input_attrs[0].size_with_stride > 0
-        ? input_attrs[0].size_with_stride : input_attrs[0].size;
-    // RKNN 官方零拷贝接口要求使用查询得到的 size_with_stride。若它不足以
-    // 容纳 UINT8/NHWC RGB 布局，说明该 runtime/model 组合不能安全走此路径。
-    if (allocation_size < required_size) return false;
-    bound_input_attr_.w_stride = static_cast<uint32_t>(input_wstride_);
-    bound_input_attr_.h_stride = static_cast<uint32_t>(input_hstride_);
-    bound_input_attr_.size = static_cast<uint32_t>(
-        static_cast<uint64_t>(width) * height * channel);
-    bound_input_attr_.size_with_stride = allocation_size;
-
-    input_mem_ = rknn_create_mem(rkModel, allocation_size);
-    if (!input_mem_ || input_mem_->fd < 0 || input_mem_->size < required_size)
+    input_mem_ = rknn_create_mem(rkModel, plan.allocation_bytes);
+    if (!input_mem_ || input_mem_->fd < 0 || !input_mem_->virt_addr ||
+        input_mem_->size < plan.allocation_bytes)
     {
         if (input_mem_) rknn_destroy_mem(rkModel, input_mem_);
+        input_mem_ = nullptr;
+        return false;
+    }
+    // 初始化一次全部可见区和 stride padding；逐帧只覆盖图像内容。
+    memset(input_mem_->virt_addr, 114, input_mem_->size);
+    if (rknn_mem_sync(rkModel, input_mem_, RKNN_MEMORY_SYNC_TO_DEVICE) < 0)
+    {
+        rknn_destroy_mem(rkModel, input_mem_);
         input_mem_ = nullptr;
         return false;
     }
@@ -634,7 +681,9 @@ bool rknn_lite::preprocessMatLetterbox(const cv::Mat& source,
 int rknn_lite::prepareFromFd(int src_fd, int src_width, int src_height,
                              int src_stride, int src_height_stride,
                              size_t src_buffer_size,
-                             pipeline::RgaPixelFormat src_format)
+                             pipeline::RgaPixelFormat src_format,
+                             int rotation,
+                             pipeline::RgaColorSpace color_space)
 {
     prepared_input_ready_ = false;
     if (rkModel == 0 || !fd_hw_path_ready_ || !zero_copy_input_ready_ ||
@@ -650,12 +699,15 @@ int rknn_lite::prepareFromFd(int src_fd, int src_width, int src_height,
         return -1;
     }
 
-    const float scale = std::min(static_cast<float>(width) / src_width,
-                                 static_cast<float>(height) / src_height);
+    if (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270) return -1;
+    const int logical_width = rotation == 90 || rotation == 270 ? src_height : src_width;
+    const int logical_height = rotation == 90 || rotation == 270 ? src_width : src_height;
+    const float scale = std::min(static_cast<float>(width) / logical_width,
+                                 static_cast<float>(height) / logical_height);
     int resized_w = std::min(width, std::max(2,
-        static_cast<int>(std::round(src_width * scale)) & ~1));
+        static_cast<int>(std::round(logical_width * scale)) & ~1));
     int resized_h = std::min(height, std::max(2,
-        static_cast<int>(std::round(src_height * scale)) & ~1));
+        static_cast<int>(std::round(logical_height * scale)) & ~1));
     if (resized_w <= 0 || resized_h <= 0) return -1;
     const int left = (width - resized_w) / 2;
     const int top = (height - resized_h) / 2;
@@ -667,7 +719,7 @@ int rknn_lite::prepareFromFd(int src_fd, int src_width, int src_height,
             src_fd, src_width, src_height, source_stride, source_height_stride,
             src_buffer_size, src_format, input_mem_->fd, width, height,
             input_wstride_, input_hstride_, input_mem_->size,
-            resized_w, resized_h, left, top, clear_padding, 114))
+            resized_w, resized_h, left, top, clear_padding, 114, rotation, color_space))
     {
         fd_padding_valid_ = false;
         return -1;
@@ -679,8 +731,8 @@ int rknn_lite::prepareFromFd(int src_fd, int src_width, int src_height,
     fd_last_offset_x_ = left;
     fd_last_offset_y_ = top;
 
-    prepared_scale_w_ = static_cast<float>(resized_w) / src_width;
-    prepared_scale_h_ = static_cast<float>(resized_h) / src_height;
+    prepared_scale_w_ = static_cast<float>(resized_w) / logical_width;
+    prepared_scale_h_ = static_cast<float>(resized_h) / logical_height;
     prepared_pad_x_ = static_cast<float>(left);
     prepared_pad_y_ = static_cast<float>(top);
     prepared_input_ready_ = true;
@@ -697,9 +749,8 @@ int rknn_lite::inferPrepared(detect_result_group_t &detect_result_group,
     const float pad_x = prepared_pad_x_;
     const float pad_y = prepared_pad_y_;
 
-    rknn_output outputs[io_num.n_output];
-    memset(outputs, 0, sizeof(outputs));
-    for (uint32_t i = 0; i < io_num.n_output; ++i) outputs[i].want_float = 0;
+    rknn_output* outputs = output_buffers_.prepare();
+    if (!outputs) return -1;
 
     {
         // Only RKNN runtime/NPU operations hold the global NPU lock. RGA and CPU
@@ -714,15 +765,21 @@ int rknn_lite::inferPrepared(detect_result_group_t &detect_result_group,
 
     const float nms_threshold = nms_threshold_;
     const float box_conf_threshold = confidence_threshold_;
-    try {
+    if (!output_buffers_.validateReturned())
+    {
+        fprintf(stderr,
+                "[rknn_lite] model id=%d: runtime changed preallocated output contract\n",
+                id);
+        ret = -1;
+    }
+    else try {
         if (io_num.n_output >= 6 && io_num.n_output % 3 == 0)
         {
-            std::vector<void*> output_buffers(io_num.n_output);
-            for (uint32_t i = 0; i < io_num.n_output; ++i) output_buffers[i] = outputs[i].buf;
-            ret = post_process_yolov8(output_buffers, output_attrs, io_num.n_output,
+            ret = post_process_yolov8(output_buffers_.pointerView(),
+                output_attrs, io_num.n_output,
                 height, width, box_conf_threshold, nms_threshold,
                 scale_w, scale_h, pad_x, pad_y,
-                &detect_result_group, class_num, label_path_);
+                &detect_result_group, class_num, postprocess_workspace_);
         }
         else ret = -1;
     } catch (const std::exception& error) {
@@ -798,7 +855,7 @@ int rknn_lite::interf(detect_result_group_t &detect_result_group, bool draw_resu
 
     // set_io_mem 一旦绑定后，两条输入路径必须写入同一块内存。Mat 路径按
     // RKNN 的真实 stride 逐行写入并显式同步 CPU cache。
-    if (zero_copy_input_ready_ && !copyMatToBoundInput(rga_output_buf_))
+    if (!copyMatToBoundInput(rga_output_buf_))
     {
         return -1;
     }
@@ -806,19 +863,9 @@ int rknn_lite::interf(detect_result_group_t &detect_result_group, bool draw_resu
     std::unique_lock<std::mutex> npu_lock;
     if (npu_mutex) npu_lock = std::unique_lock<std::mutex>(*npu_mutex);
 
-    // 未绑定 DMA 输入时保留兼容路径；正常板端路径不再调用 rknn_inputs_set。
-    if (!zero_copy_input_ready_)
-    {
-        inputs[0].buf = (void *)rga_output_buf_.data;
-        ret = rknn_inputs_set(rkModel, io_num.n_input, inputs);
-        if (ret < 0) return -1;
-    }
-
-    // 4. 执行推理：触发 NPU 硬件进行神经网络计算
-    rknn_output outputs[io_num.n_output];
-    memset(outputs, 0, sizeof(outputs));
-    for (uint32_t i = 0; i < io_num.n_output; i++)
-        outputs[i].want_float = 0; // 使用量化输出以获得最高推理性能
+    // 4. 执行推理：输出 descriptor/storage 已在模型初始化时建立。
+    rknn_output* outputs = output_buffers_.prepare();
+    if (!outputs) return -1;
     
     ret = rknn_run(rkModel, NULL);
     if (ret < 0)
@@ -841,13 +888,19 @@ int rknn_lite::interf(detect_result_group_t &detect_result_group, bool draw_resu
     // 计算坐标映射因子：用于将模型输出的归一化坐标还原到原始图像尺度
     // 7. 量化参数转换：获取模型训练时保留的 Scale 和 ZeroPoint 用于反量化
     // 8. 结果解析：执行后处理算法，将原始张量转换为具体的检测框坐标和类别
-    try {
+    if (!output_buffers_.validateReturned())
+    {
+        fprintf(stderr,
+                "[rknn_lite] model id=%d: runtime changed preallocated output contract\n",
+                id);
+        ret = -1;
+    }
+    else try {
         if (io_num.n_output >= 6 && io_num.n_output % 3 == 0) {
-            std::vector<void*> output_buffers(io_num.n_output);
-            for (uint32_t i = 0; i < io_num.n_output; ++i) output_buffers[i] = outputs[i].buf;
-            ret = post_process_yolov8(output_buffers, output_attrs, io_num.n_output,
+            ret = post_process_yolov8(output_buffers_.pointerView(),
+                output_attrs, io_num.n_output,
                 height, width, box_conf_threshold, nms_threshold, scale_w, scale_h, pad_x, pad_y,
-                &detect_result_group, class_num, label_path_);
+                &detect_result_group, class_num, postprocess_workspace_);
         } else ret = -1;
     } catch (const std::exception& error) {
         fprintf(stderr, "[rknn_lite] postprocess exception: %s\n", error.what());

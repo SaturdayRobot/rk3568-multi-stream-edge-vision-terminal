@@ -18,10 +18,11 @@
  */
 
 // 标准库头文件
-#include <cstdint>   // uint8_t / int 等定宽类型
+#include <array>
 #include <atomic>    // std::atomic<bool> 原子布尔值
+#include <cstddef>
+#include <cstdint>   // uint8_t / int 等定宽类型
 #include <memory>
-#include <vector>
 
 // OpenCV 头文件
 #include <opencv2/core/mat.hpp>  // cv::Mat 图像矩阵类型
@@ -118,6 +119,10 @@ struct RgaDmaComposeTask {
     std::shared_ptr<void> lease;
 };
 
+inline constexpr size_t kMaxRgaDmaComposeTasks = 6;
+using RgaDmaComposeTaskArray =
+    std::array<RgaDmaComposeTask, kMaxRgaDmaComposeTasks>;
+
 /**
  * @class RgaPreprocessor
  * @brief RGA 硬件加速预处理器
@@ -166,18 +171,7 @@ public:
                          int dst_height_stride = 0);
 
     /**
-     * @brief 从 DMA-BUF fd 输入进行预处理（零拷贝路径）
-     * @param src_fd          输入 DMA-BUF 文件描述符
-     * @param src_width       输入帧宽度（像素）
-     * @param src_height      输入帧高度（像素）
-     * @param src_stride      输入行步长（字节）
-     * @param dst             输出 cv::Mat（自动分配为 target 尺寸）
-     * @param src_height_stride 输入垂直步长；0 表示可见高度
-     * @param src_buffer_size   DMA-BUF 缓冲区总大小（字节）
-     * @return true 成功
-     *
-     * 不经过 CPU 拷贝像素，直接从 DMA-BUF fd 导入 RGA 硬件处理，
-     * 是最高性能的预处理路径。
+     * @brief 从 DMA-BUF fd 输入进行预处理，输出到 cv::Mat
      */
     bool processFromFd(int src_fd, int src_width, int src_height, int src_stride,
                        cv::Mat& dst, int src_height_stride = 0,
@@ -199,19 +193,18 @@ public:
                                 int resized_width, int resized_height,
                                 int offset_x, int offset_y,
                                 bool clear_padding,
-                                uint8_t padding_value = 114);
+                                uint8_t padding_value = 114,
+                                int rotation = 0,
+                                RgaColorSpace color_space = RgaColorSpace::Bt709Limited);
 
     /// 多路NV12/NV21 DMA在一个RGA job内旋转/缩放/拼接，直接写MPP NV12输入。
-    bool composeDmaToFdNv12(const std::vector<RgaDmaComposeTask>& tasks,
+    bool composeDmaToFdNv12(const RgaDmaComposeTaskArray& tasks,
+                            size_t task_count,
                             int dst_fd, int dst_width, int dst_height,
                             int dst_stride, int dst_height_stride,
                             size_t dst_buffer_size);
 
     /// BGR 图像硬件旋转
-    /// @param src 输入 BGR 图像
-    /// @param dst 输出旋转后的 BGR 图像
-    /// @param rotation 顺时针旋转角度：0/90/180/270
-    /// @return true 成功
     bool rotateBgr(const cv::Mat& src, cv::Mat& dst, int rotation) const;
 
     /// 是否实际使用了 RGA（还是回退了 CPU 路径）
@@ -228,7 +221,6 @@ private:
     bool processRgaToBuffer(const cv::Mat& src, uint8_t* dst_data, int dst_stride,
                             int dst_height_stride);
 
-    /// RGA DMA-BUF fd 输入实现（零拷贝路径的核心实现）
     bool processRgaFd(int src_fd, int src_width, int src_height, int src_stride,
                       cv::Mat& dst, int src_height_stride, size_t src_buffer_size);
 
@@ -241,7 +233,9 @@ private:
                                    int resized_width, int resized_height,
                                    int offset_x, int offset_y,
                                    bool clear_padding,
-                                   uint8_t padding_value);
+                                   uint8_t padding_value,
+                                   int rotation,
+                                   RgaColorSpace color_space);
 
     RgaPreprocessConfig config_;      // 预处理配置副本
     bool initialized_   = false;      // 是否已完成初始化

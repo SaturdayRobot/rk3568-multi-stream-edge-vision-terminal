@@ -17,7 +17,11 @@
 
 // 项目内部头文件
 #include "data_processing/postprocess.h"       // detect_result_group_t 检测结果结构体
+#include "pipeline/inference_job.h"        // InferenceJob, InferenceFrameRef
+#include "pipeline/inference_result_collection.h" // 可扩展固定容量结果集合
+#include "pipeline/model_registry.h"           // 模型元数据、generation 与上下文状态
 #include "pipeline/rga_preprocessor.h"         // RgaPixelFormat DMA输入格式
+#include "pipeline/stream_identity.h"          // 六路稳定 StreamId 与配置策略映射
 #include "rknn_api.h"                          // Rockchip NPU API (rknn_core_mask 等)
 
 class rknn_lite;                               // 前向声明 RKNN Lite 推理运行时封装类
@@ -49,9 +53,8 @@ enum class InferenceModelId : uint8_t {
  * 封装一次推理（可能包含多个模型）的完整输出。
  */
 struct InferenceResult {
-    std::array<detect_result_group_t, kMaxInferenceModels> detections{}; // 各模型的检测结果数组
+    InferenceResultCollection results; // 按 stream/task/model generation 标识的结果项
     bool success = false;         // 推理是否成功完成
-    uint8_t updated_mask = 0;     // 位掩码标记哪些模型被更新（bit[model_id]=1 表示已更新）
     bool skipped = false;         // 是否被跳帧跳过（未实际推理）
     std::string skip_reason;      // 跳帧原因描述（用于调试）
 };
@@ -70,8 +73,10 @@ struct InferenceFrameDesc {
     int width_stride = 0;      // 行步长（字节），对齐后的每行尺寸
     int height_stride = 0;     // 高度步长（像素），对齐后的垂直尺寸
     size_t buffer_size = 0;    // 缓冲区总大小（字节）
-    RgaPixelFormat pixel_format = RgaPixelFormat::NV12; // NV12/NV16 DMA格式
-    int scheduler_slot = 0;    // 调度槽位：0 = A路 (external_rtsp), 1 = B路 (imx415)
+    RgaPixelFormat pixel_format = RgaPixelFormat::NV12; // NV12/NV21/NV16 DMA格式
+    RgaColorSpace color_space = RgaColorSpace::Bt709Limited; // 源YUV色彩空间
+    int rotation = 0;         // 输入顺时针旋转角度：0/90/180/270
+    StreamId stream_id = StreamId::Invalid; // 稳定六路身份；Invalid 必须 fail-closed
     std::shared_ptr<void> frame_hold; // 保持源 DMA-BUF 到所有模型 RGA 读取完成
     /// 检查描述符是否有效（DMA fd 有效且尺寸非零）
     bool valid() const { return dma_fd >= 0 && width > 0 && height > 0; }
@@ -88,11 +93,12 @@ struct InferenceModelConfig {
     std::string path;                // RKNN 模型文件路径
     std::string label_path;          // 标签文件路径（每行一个类别名）
     int class_count = 1;             // 该模型的类别总数
-    // 按源流的类别白名单：[0]=Stream A (external_rtsp), [1]=Stream B (imx415)
+    // 按配置策略的类别白名单：ExternalRtsp / Imx415
     // 空集 = 允许所有类别（不过滤）
-    std::array<std::set<int>, 2> stream_class_filter; // 两路流各自的类别 ID 白名单
+    std::array<std::set<int>, kInferencePolicyCount> policy_class_filter;
     float confidence_threshold = 0.40F;  // 置信度阈值（低于此值的检测结果被丢弃）
     float nms_threshold = 0.50F;         // NMS（非极大值抑制）的 IoU 阈值
+    std::string version = "startup";    // 模型版本；远程替换时必须生成新 generation
 };
 
 /**
@@ -103,10 +109,10 @@ struct InferenceModelConfig {
  */
 struct InferenceServiceConfig {
     std::array<InferenceModelConfig, kMaxInferenceModels> models{}; // 各模型的配置数组
-    // slot 0=external RTSP (A路), slot 1=IMX415 (B路). Each bit selects a model.
-    // 默认: A路=Coco+Ppe (0x05), B路=Coco+Fire (0x03)
-    std::array<uint8_t, 2> source_model_masks{{0x05, 0x03}};       // 每路流启用哪些模型的位掩码
-    std::array<int, 2> source_models_per_frame{{2, 2}};             // 每路流每帧运行的模型数量
+    // 两类配置策略：ExternalRtsp / Imx415。每个位选择一个模型。
+    // 默认: 五路 RTSP 与 IMX415 都执行 Coco+Ppe (0x05)
+    std::array<uint8_t, kInferencePolicyCount> policy_model_masks{{0x05, 0x05}};
+    std::array<int, kInferencePolicyCount> policy_models_per_frame{{2, 2}};
 };
 
 /**
@@ -160,14 +166,14 @@ public:
 
     /**
      * @brief 执行推理（从 cv::Mat 输入）
-     * @param frame          输入图像（BGR 格式）
-     * @param scheduler_slot 调度槽位：0=A路, 1=B路
+     * @param frame     输入图像（BGR 格式）
+     * @param stream_id 稳定六路身份
      * @return 推理结果（包含所有启用的模型检测结果）
      *
-     * 根据配置的 source_model_masks[scheduler_slot] 选择启用的模型，
+     * 根据 stream_id 映射的配置策略选择启用模型，并按六路独立轮转。
      * 轮询执行推理并将结果聚合到 InferenceResult 中。
      */
-    InferenceResult infer(const cv::Mat& frame, int scheduler_slot = 0);
+    InferenceResult infer(const cv::Mat& frame, StreamId stream_id);
 
     /**
      * @brief 执行推理（从 DMA-BUF fd 输入，零拷贝路径）
@@ -185,32 +191,65 @@ public:
     /// 获取运行统计的原子快照
     ModelRuntimeStats statsSnapshot() const;
 
+    /// 获取启动期/替换期模型注册表的不可变快照（不在逐帧路径调用）
+    std::vector<ModelRegistry::EntryPtr> modelRegistrySnapshot() const {
+        return model_registry_.snapshot();
+    }
+
+    /// 按固定模型槽位取得注册表 entry；空槽或未注册返回 nullptr
+    ModelRegistry::EntryPtr modelEntry(InferenceModelId model_id) const;
+
+    /// 按固定模型槽位取得 ModelHandle
+    ModelHandle modelHandle(InferenceModelId model_id) const {
+        const size_t slot = static_cast<size_t>(model_id);
+        if (slot >= kMaxInferenceModels) return {};
+        return model_handles_[slot];
+    }
+
     /// 设置 NPU 核心掩码（控制使用哪些 NPU 核心）
     void setCoreMask(rknn_core_mask mask);
 
     /// 注入 NPU 热管理器（用于根据温度调整 NPU 频率）
     void setThermalManager(utils::NpuThermalManager* mgr) { thermal_mgr_ = mgr; }
 
+    /**
+     * @brief 执行单个推理任务（供 NpuInferenceWorker 调用）
+     * @param job   推理任务（包含 model_handle 和 frame 信息）
+     * @param output 检测结果输出
+     * @return true 执行成功；false 执行失败
+     *
+     * 复用 inferFromFd() 路径，通过 Job 的 model_handle 定位模型槽位，
+     * 使用 InferenceFrameRef 中的 DMA-BUF 信息执行零拷贝推理。
+     * 不经过轮转调度，直接执行指定模型的单次推理。
+     */
+    bool executeJob(const InferenceJob& job, detect_result_group_t& output);
+
+    /// 按 ModelHandle 查找对应的固定槽位索引（-1 表示未找到）
+    int modelSlotForHandle(const ModelHandle& handle) const;
+
 private:
     /**
      * @brief 推理内部实现
-     * @param frame          cv::Mat 输入（可为 nullptr 表示使用 fd 输入）
-     * @param desc           DMA-BUF 描述符（可为 nullptr 表示使用 Mat 输入）
-     * @param scheduler_slot 调度槽位
+     * @param frame     cv::Mat 输入（可为 nullptr 表示使用 fd 输入）
+     * @param desc      DMA-BUF 描述符（可为 nullptr 表示使用 Mat 输入）
+     * @param stream_id 稳定六路身份
      * @return 推理结果
      *
      * 完成 RGA 预处理、模型推理、后处理的全流程。
      */
-    InferenceResult inferImpl(const cv::Mat* frame, InferenceFrameDesc* desc, int scheduler_slot);
+    InferenceResult inferImpl(const cv::Mat* frame, InferenceFrameDesc* desc,
+                              StreamId stream_id);
 
     InferenceServiceConfig config_;                                    // 推理服务配置副本
     std::atomic<bool> initialized_{false};                              // 初始化完成标志
     std::array<std::unique_ptr<rknn_lite>, kMaxInferenceModels> models_; // 各模型的运行时实例（unique_ptr 独占所有权）
+    ModelRegistry model_registry_;                                     // 动态模型元数据/状态注册表
+    std::array<ModelHandle, kMaxInferenceModels> model_handles_{};      // 固定槽到稳定 registry handle 的启动期适配
     mutable std::shared_mutex lifecycle_mutex_;                          // 防止推理期间释放模型
     std::mutex npu_mutex_;                                             // NPU 全局互斥锁（确保推理串行执行）
     std::array<std::mutex, kMaxInferenceModels> model_mutex_;          // 每个模型的独立锁（保护模型特定状态）
     utils::NpuThermalManager* thermal_mgr_ = nullptr;                  // NPU 热管理器指针（非持有）
-    std::array<std::atomic<uint64_t>, 2> source_round_robin_{};        // 每路流模型的轮询计数器
+    std::array<std::atomic<uint64_t>, kStreamCount> source_round_robin_{}; // 六路独立模型轮询计数
     // 以下为模型运行时统计（原子变量，线程安全）
     std::array<std::atomic<uint64_t>, kMaxInferenceModels> model_count_{};      // 各模型推理次数
     std::array<std::atomic<uint64_t>, kMaxInferenceModels> model_total_us_{};  // 各模型累计推理耗时（微秒）

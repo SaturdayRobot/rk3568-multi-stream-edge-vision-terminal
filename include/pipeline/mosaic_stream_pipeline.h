@@ -8,7 +8,7 @@
  * 合成为一个马赛克画面，并通过RTSP推送到流媒体服务器。
  *
  * 主要功能：
- * 1. 多视频流合成（A路 RTSP + B路 IMX415 拼成 2x2 或左右布局）
+ * 1. 多视频流合成（5路 RTSP + 1路 IMX415，固定 2x3 布局）
  * 2. 马赛克画面生成（RGA 硬件加速 resize + blit）
  * 3. RTSP 推流（通过 EncodedMediaService 编码后推送）
  * 4. 帧率控制与性能监控
@@ -46,16 +46,16 @@ struct MosaicStreamConfig {
     bool enable = false;                    // 是否启用马赛克流处理管道
     int width = 1280;                       // 输出分辨率宽度（像素）
     int height = 720;                       // 输出分辨率高度（像素）
-    int fps = 15;                           // 输出帧率（FPS）
+    int fps = 30;                           // 输出帧率（FPS）
     int bitrate = 2000000;                  // 输出码率（bps，默认 2Mbps）
     std::string rtsp_url;                   // RTSP 推流地址（如 rtsp://mediamtx:8554/mosaic）
     bool enable_rtsp = true;                // 是否启用 RTSP 推流
-    std::string input_mode = "side_by_side"; // 输入布局模式：side_by_side（左右）/ vertical（上下）
+    std::string input_mode = "grid_2x3";     // 输入布局模式：固定 2 行 x 3 列
     bool preserve_aspect_ratio = true;       // 是否等比缩放并居中补边（禁止画面拉伸变形）
     std::string aspect_mode = "contain";     // 宽高比适配模式：cover（满幅裁剪）/ contain（完整补边）
     bool draw_overlay = true;                // 是否在最终画布上绘制检测框与性能指标叠加层
     int stream_queue_size = 3;              // 推流队列深度（待编码帧缓冲数）
-    int rtsp_packet_queue_size = 6;          // 发往 MediaMTX 的编码包低延迟队列深度
+    int rtsp_packet_queue_size = 4;          // 发往 MediaMTX 的编码包低延迟队列深度
     bool stream_drop_oldest_when_full = true; // 队列满时是否丢弃旧帧（true=丢弃旧帧保留新帧）
     bool stream_consume_latest_only = true;   // 消费端是否每轮只处理最新帧（跳过积压的旧帧）
     bool stream_resize_on_mismatch = false;  // 分辨率不匹配时是否自动 resize 适配
@@ -137,6 +137,30 @@ public:
         return media_service_ ? media_service_->droppedFrames() : 0;
     }
 
+    uint64_t queuedFrameDrops() const {
+        return media_service_ ? media_service_->queuedFrameDrops() : 0;
+    }
+
+    uint64_t processingDrops() const {
+        return media_service_ ? media_service_->processingDrops() : 0;
+    }
+
+    size_t frameQueueDepth() const {
+        return media_service_ ? media_service_->frameQueueDepth() : 0;
+    }
+
+    size_t rtspQueueDepth() const {
+        return media_service_ ? media_service_->rtspQueueDepth() : 0;
+    }
+
+    uint64_t encodedFrames() const {
+        return media_service_ ? media_service_->encodedFrames() : 0;
+    }
+
+    uint64_t sentFrames() const {
+        return media_service_ ? media_service_->sentFrames() : 0;
+    }
+
     /// RTSP 包队列累计丢弃数
     uint64_t droppedRtspPackets() const {
         return media_service_ ? media_service_->droppedRtspPackets() : 0;
@@ -178,8 +202,8 @@ private:
      * @brief 合成马赛克帧
      * @return 合成后的马赛克帧（cv::Mat BGR 图像）
      *
-     * 从 FrameHub 获取可见光与多路 RTSP 视频流，
-     * 将它们缩放并拼接成指定布局（side_by_side / vertical）。
+     * 从 FrameHub 获取 5 路 RTSP 与 IMX415 视频流，
+     * 将它们按 camera1..camera5、IMX415 顺序拼接成 2x3。
      * 如果某路视频流获取失败，对应区域将显示黑色。
      */
     cv::Mat composeFrame();
@@ -200,7 +224,7 @@ private:
     void probeRga();
 
     /// 更新遥测数据（CPU/NPU/RGA/DDR 占用率、丢帧率等）
-    void updateTelemetry(const std::vector<FrameHub::FrameSnapshot>& snapshot);
+    void updateTelemetry(const FrameHub::SnapshotArray& snapshot);
 
     /// 在画布上绘制全局叠加层（检测框、FPS 等性能指标文字）
     void drawGlobalOverlay(cv::Mat& canvas) const;
@@ -222,21 +246,19 @@ private:
     // 预分配三缓冲，避免逐帧分配；compose 不再整帧复制到下一画布
     cv::Mat mosaic_canvas_[3];               // 三缓冲画布数组（生产者-消费者解耦）
     std::atomic<int> write_idx_{0};           // 当前写入画布索引（0/1/2 轮转）
-    std::array<cv::Mat, 2> tile_bufs_;        // 双路预分配 tile 临时缓冲（避免重复分配）
+    std::array<cv::Mat, kMosaicSourceCount> tile_bufs_; // 六路 tile 临时缓冲
 
     // ── RGA 状态 ──
     bool rga_available_ = false;              // RGA 硬件是否可用（探测结果）
     bool rga_probed_ = false;                 // 是否已完成 RGA 硬件探测
 
     // ── 帧同步统计 ──
-    uint64_t sync_pairs_ = 0;                 // 成功同步的帧对总数
-    uint64_t sync_drop_first_ = 0;            // 第一路因同步丢弃的帧数
-    uint64_t sync_drop_second_ = 0;           // 第二路因同步丢弃的帧数
-    int64_t sync_delta_total_ns_ = 0;         // 同步时间差累计（纳秒），用于计算平均差
-    int64_t sync_delta_max_ns_ = 0;           // 同步时间差最大值（纳秒）
+    uint64_t sync_groups_ = 0;                // 成功同步的六路帧组总数
+    std::array<uint64_t, kMosaicSourceCount> sync_drops_{}; // 各路同步丢帧
+    int64_t sync_span_total_ns_ = 0;          // 同步组时间跨度累计
+    int64_t sync_span_max_ns_ = 0;            // 同步组最大时间跨度
     int sync_fail_streak_ = 0;                // 连续同步失败次数（用于降级决策）
     int sync_skip_cooldown_ = 0;              // 跳过同步剩余帧数（避免超时拖累帧率）
-    std::vector<FrameHub::FrameSnapshot> last_synced_snapshot_; // 最近成功配对帧
 
     // ── 帧时间戳 ──
     int64_t last_composed_mono_ns_ = 0;       // 上次合成帧的 monotonic 时间戳（纳秒）

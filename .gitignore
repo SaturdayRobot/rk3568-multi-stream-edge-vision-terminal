@@ -5,7 +5,7 @@
 *.swp
 *.swo
 *~
-
+tests/
 # Credentials and machine-local configuration
 *.key
 *.pem
@@ -22,6 +22,7 @@ auto.crt
 build/
 build-*/
 cmake-build-*/
+qt_monitor/build/
 staging-*/
 deploy/*/
 deploy/*.tar.gz

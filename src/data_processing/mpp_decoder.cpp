@@ -71,6 +71,10 @@ MppDecoder::~MppDecoder()
 
 int MppDecoder::Init(int video_type, int fps, void *userdata, int id)
 {
+    buffer_group_usage_bytes_.store(0, std::memory_order_relaxed);
+    buffer_frame_size_bytes_.store(0, std::memory_order_relaxed);
+    buffer_limit_.store(0, std::memory_order_relaxed);
+
     // === 防御式清理：避免重复调用 Init() 导致资源泄漏 ===
     if (packet)
     {
@@ -264,7 +268,7 @@ int MppDecoder::Decode(uint8_t *pkt_data, int pkt_size, int pkt_eos, int64_t pts
         mpp_packet_clr_eos(packet);          // 清除流结束标记
 
     // === 解码循环的控制常量 ===
-    const RK_S32 kMaxPutRetry = 30;       // put_packet 最大重试次数（缓冲区满时）
+    const RK_S32 kMaxPutRetry = 60;       // put_packet 最大重试次数（缓冲区满时）
     const RK_S32 kMaxGetTimeoutRetry = 0; // 实时链不在单个 packet 上等待输出
     const RK_S32 kMaxDrainPerRound = 16;  // 每轮最多拉取帧数，防止单次调用长时间占用线程
 
@@ -275,6 +279,7 @@ int MppDecoder::Decode(uint8_t *pkt_data, int pkt_size, int pkt_eos, int64_t pts
     while (!stream_eos)  // 主循环：投喂+拉取直到流结束或 packet 处理完成
     {
         // === 阶段1：投喂数据包到 MPP 解码器 ===
+        bool put_backpressured = false;
         if (!pkt_done)
         {
             // decode_put_packet：将码流数据包提交到解码器硬件队列
@@ -286,25 +291,23 @@ int MppDecoder::Decode(uint8_t *pkt_data, int pkt_size, int pkt_eos, int64_t pts
             }
             else if (ret == MPP_ERR_BUFFER_FULL || ret == MPP_ERR_TIMEOUT)
             {
-                // 解码器内部缓冲区已满：等待硬件消费后重试
+                // 输入队列满并不表示硬件没有完成帧。多路解码时，某一路可能在
+                // 等待调度期间积累输出；若这里只重试 put_packet 而不执行下面的
+                // get_frame，输出缓冲永远得不到归还，最终形成永久背压死锁。
+                // 标记背压后继续进入拉取阶段，先排空已完成输出，再重试当前包。
+                put_backpressured = true;
                 if (++put_retry >= kMaxPutRetry)
                 {
-                    std::cerr << "MPP put_packet retry limit reached (" << kMaxPutRetry << ")" << std::endl;
+                    std::cerr << "[MppDecoder:" << id
+                              << "] put_packet retry limit reached ("
+                              << kMaxPutRetry << ")" << std::endl;
                     break;  // 达到最大重试次数，放弃本轮解码
                 }
-                // 自适应等待策略：前3次用 sched_yield 让出 CPU（低延迟，~微秒级）
-                // 后续用 usleep(1ms)，避免高频忙等导致的 CPU 飙升
-                // 原理：缓冲区满通常意味着硬件解码速度跟不上输入，需要更长的等待时间
-                if (put_retry <= 3) {
-                    sched_yield();   // 让出 CPU 时间片给其他线程/进程（包括 MPP 硬件中断处理线程）
-                } else {
-                    usleep(1000);    // 睡眠 1000 微秒（1毫秒），给硬件消费留足时间
-                }
-                continue;  // 重试投喂
             }
             else
             {
-                std::cerr << "decode_put_packet failed ret=" << ret << std::endl;
+                std::cerr << "[MppDecoder:" << id
+                          << "] decode_put_packet failed ret=" << ret << std::endl;
                 break;  // 投喂失败（硬件错误等），退出循环
             }
         }
@@ -348,7 +351,8 @@ int MppDecoder::Decode(uint8_t *pkt_data, int pkt_size, int pkt_eos, int64_t pts
             if (ret != MPP_OK)
             {
                 // 获取帧失败（硬件错误等），记录日志并结束本轮拉取
-                std::cerr << "decode_get_frame failed ret=" << ret << std::endl;
+                std::cerr << "[MppDecoder:" << id
+                          << "] decode_get_frame failed ret=" << ret << std::endl;
                 break;
             }
 
@@ -408,8 +412,24 @@ int MppDecoder::Decode(uint8_t *pkt_data, int pkt_size, int pkt_eos, int64_t pts
                 if (ret)
                 {
                     frame_ok = false;
-                    std::cerr << "handle info-change failed ret=" << ret << std::endl;
+                    std::cerr << "[MppDecoder:" << id
+                              << "] handle info-change failed ret=" << ret << std::endl;
                 }
+                else
+                {
+                    buffer_frame_size_bytes_.store(
+                        static_cast<size_t>(buf_size), std::memory_order_relaxed);
+                    buffer_limit_.store(16, std::memory_order_relaxed);
+                    buffer_group_usage_bytes_.store(
+                        mpp_buffer_group_usage(data->frm_grp),
+                        std::memory_order_relaxed);
+                }
+
+                // info-change 只是携带新格式信息的控制帧，不会交给上层。必须在
+                // 本轮立即释放；否则下一次 decode_get_frame 会覆盖 frame 指针，
+                // 多路启动时会泄漏控制帧并占住 MPP 内部槽位。
+                mpp_frame_deinit(&frame);
+                frame = NULL;
             }
             else
             {
@@ -435,6 +455,12 @@ int MppDecoder::Decode(uint8_t *pkt_data, int pkt_size, int pkt_eos, int64_t pts
                     int dma_fd = frame_buf ? mpp_buffer_get_fd(frame_buf) : -1;
                     // mpp_buffer_get_size：获取缓冲区总大小（字节）
                     size_t dma_size = frame_buf ? mpp_buffer_get_size(frame_buf) : 0;
+                    if (data->frm_grp)
+                    {
+                        buffer_group_usage_bytes_.store(
+                            mpp_buffer_group_usage(data->frm_grp),
+                            std::memory_order_relaxed);
+                    }
                     const int64_t frame_pts_us = mpp_frame_get_pts(frame);
 
                     // --- 帧生命周期管理 ---
@@ -491,6 +517,16 @@ int MppDecoder::Decode(uint8_t *pkt_data, int pkt_size, int pkt_eos, int64_t pts
         // packet 已成功投喂且已拉取完输出帧，退出主循环
         if (pkt_done)
             break;
+
+        // put_packet 因背压失败时，已经先尝试排空输出。若硬件尚未产出帧，
+        // 再短暂让出 CPU 后重试当前 packet，避免忙等占满解码线程。
+        if (put_backpressured) {
+            if (put_retry <= 3) {
+                sched_yield();
+            } else {
+                usleep(1000);
+            }
+        }
     }
 
     // === 清理 packet 状态，准备下次复用 ===

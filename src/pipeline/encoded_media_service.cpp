@@ -37,6 +37,8 @@ public:
         AVStream* stream = avformat_new_stream(context_, nullptr);
         if (!stream) return false;
         stream->time_base = AVRational{1, 90000};                            // RTSP 时间基 1/90000（H.264 标准时钟）
+        stream->avg_frame_rate = AVRational{config.fps, 1};                  // 对外声明恒定输出帧率
+        stream->r_frame_rate = AVRational{config.fps, 1};
         stream->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;                   // 流类型：视频
         stream->codecpar->codec_id = AV_CODEC_ID_H264;                       // 编码格式：H.264
         stream->codecpar->width = config.width;                              // 视频宽度
@@ -77,13 +79,14 @@ public:
     // - 返回值: true 表示写入成功
     // - 内部完成纳秒时间基到 RTSP 90000 时间基的转换
     bool write(const recording::EncodedPacket& packet) {
-        if (!opened_ || !context_ || !packet.data || packet.data->empty()) return false;
+        if (!opened_ || !context_ || packet.data.empty()) return false;
         // 以首个包的 PTS 为基准零点，后续包计算相对 PTS
         if (base_pts_ns_ < 0) base_pts_ns_ = packet.pts_ns;
         AVPacket output{};
         av_init_packet(&output);
-        output.data = packet.data->data();                                   // 指向编码数据的指针
-        output.size = static_cast<int>(packet.data->size());                 // 编码数据大小
+        // FFmpeg 旧 AVPacket ABI 使用可写指针，但 mux 路径只读应用持有的码流。
+        output.data = const_cast<uint8_t*>(packet.data.data());
+        output.size = static_cast<int>(packet.data.size());                  // 编码数据大小
         output.stream_index = 0;                                             // 流索引（仅有一个视频流）
         // 时间基转换：从纳秒（1/1e9）转换到 RTSP 标准时间基（1/90000）
         const AVRational ns_base{1, 1000000000};                             // 纳秒时间基
@@ -123,13 +126,18 @@ private:
 
 // EncodedMediaService 构造函数
 // - config: 编码媒体配置（分辨率、帧率、码率、RTSP URL、录像参数等）
-// - 初始化帧队列（Latest 模式：满时丢弃旧帧保留最新帧）和 RTSP 包队列（Bounded 模式：满时阻塞）
+// - 初始化短深度有界帧队列和 RTSP 包队列；满时均丢最旧数据
 EncodedMediaService::EncodedMediaService(EncodedMediaConfig config)
     : config_(std::move(config)),
-      // 帧队列：容量至少为 1，Latest 模式保证始终保留最新帧，旧帧被覆盖
-      frame_queue_(static_cast<size_t>(std::max(1, config_.frame_queue_size)), QueueMode::Latest),
-      // RTSP 包队列：容量至少为 2，Bounded 模式在满时阻塞写入方
-      rtsp_queue_(static_cast<size_t>(std::max(2, config_.rtsp_packet_queue_size)), QueueMode::Bounded),
+      // 两帧左右的有界队列可吸收单次调度/RGA抖动。Latest 模式会把容量
+      // 强制为1，导致配置的 frame_queue_size 实际无效并产生周期性抽帧。
+      frame_queue_(static_cast<size_t>(
+                       std::clamp(config_.frame_queue_size, 1, 16)),
+                   QueueMode::Bounded),
+      // RTSP 包队列：容量至少为 2，满时丢最旧包，不能反向阻塞硬件编码线程
+      rtsp_queue_(static_cast<size_t>(
+                      std::clamp(config_.rtsp_packet_queue_size, 2, 256)),
+                  QueueMode::Bounded),
       recorder_(config_.recorder) {}  // 事件录像器（管理录像文件的启停）
 
 EncodedMediaService::~EncodedMediaService() { stop(); }
@@ -174,6 +182,8 @@ bool EncodedMediaService::start() {
     rtsp_queue_.reset();
     force_next_idr_.store(false, std::memory_order_release);
     processing_drops_.store(0, std::memory_order_relaxed);
+    encoded_frames_.store(0, std::memory_order_relaxed);
+    sent_frames_.store(0, std::memory_order_relaxed);
     running_.store(true);                                                    // 设置运行标志
     // 启动编码线程：从帧队列取帧 -> RGA 转 NV12 -> MPP 编码 -> 分发到录像和 RTSP 队列
     encoder_thread_ = std::thread(&EncodedMediaService::encoderLoop, this);
@@ -223,7 +233,7 @@ void EncodedMediaService::setRecordingCompletionCallback(
 }
 
 // encoderLoop(): 编码线程主循环
-// - 从帧队列取出两路DMA合成任务
+// - 从帧队列取出多路DMA合成任务
 // - 通过RGA直接写入MPP NV12输入，并在Y平面绘制轻量OSD
 // - 调用 MPP 硬件编码器生成 H.264 码流
 // - 将编码包分发到录像器和 RTSP 队列
@@ -236,8 +246,12 @@ void EncodedMediaService::encoderLoop() {
     // 主循环：运行中或队列非空时持续处理
     while (running_.load() || !frame_queue_.empty()) {
         ComposedFrame frame;
-        // 从帧队列取出待编码帧（200ms 超时，超时后检查 running 标志）
-        if (!frame_queue_.pop(frame, std::chrono::milliseconds(200))) continue;
+        // 实时模式在编码器短时落后时直接取最新帧；录像仍收到完整的已编码
+        // 时间线，但不会为了“补作业”把旧画面继续推给 WebRTC 观看端。
+        const bool got_frame = config_.consume_latest_only
+            ? frame_queue_.popLatest(frame, std::chrono::milliseconds(200))
+            : frame_queue_.pop(frame, std::chrono::milliseconds(200));
+        if (!got_frame) continue;
         // 计算端到端延迟：当前时间 - 采集时间
         const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -247,16 +261,17 @@ void EncodedMediaService::encoderLoop() {
         bool input_ready = false;
         if (frame.directDma()) {
             input_ready = direct_composer_.composeDmaToFdNv12(
-                frame.dma_layers, encoder_->inputFd(), config_.width, config_.height,
+                frame.dma_layers, frame.dma_layer_count,
+                encoder_->inputFd(), config_.width, config_.height,
                 encoder_->stride(), encoder_->verticalStride(), encoder_->inputSize());
-            if (input_ready && frame.draw_luma_overlay) {
+            if (input_ready && frame.luma_overlay_enabled) {
                 if (!encoder_->beginInputCpuAccess()) {
                     input_ready = false;
                 } else {
                     try {
                         cv::Mat luma(config_.height, config_.width, CV_8UC1,
                                      encoder_->inputData(), encoder_->stride());
-                        frame.draw_luma_overlay(luma);
+                        frame.luma_overlay.draw(luma);
                     } catch (const std::exception& error) {
                         std::cerr << "[EncodedMedia] luma OSD failed: " << error.what() << '\n';
                         input_ready = false;
@@ -287,17 +302,27 @@ void EncodedMediaService::encoderLoop() {
         if (frame.capture_mono_ns > 0 && encoded_now_ns >= frame.capture_mono_ns) {
             last_frame_age_ms_.store((encoded_now_ns - frame.capture_mono_ns) / 1000000LL);
         }
+        if (latency_sample_callback_) {
+            for (size_t i = 0; i < frame.latency_sample_count; ++i) {
+                const auto& sample = frame.latency_samples[i];
+                if (sample.valid) latency_sample_callback_(sample, encoded_now_ns);
+            }
+        }
         encoded_rate_.tick();                                                // 更新编码帧率统计
+        encoded_frames_.fetch_add(1, std::memory_order_relaxed);
 
         // 构建编码数据包
         auto packet = std::make_shared<recording::EncodedPacket>();
-        packet->data = std::make_shared<std::vector<uint8_t>>(std::move(bytes)); // 编码后的 H.264 数据
-        // PTS 计算：优先使用采集时间，保证单调递增（回退到 last_pts + 默认时长）
-        packet->pts_ns = frame.capture_mono_ns > last_pts_ns
-            ? frame.capture_mono_ns : last_pts_ns + default_duration;
+        packet->data = std::move(bytes);
+        // 输出媒体时钟严格按配置帧率前进，不能把六路采集抖动带入 RTSP PTS。
+        // capture_mono_ns 仍单独用于端到端延迟统计和帧同步。
+        packet->pts_ns = last_pts_ns > 0
+            ? last_pts_ns + default_duration
+            : (frame.capture_mono_ns > 0 ? frame.capture_mono_ns : encoded_now_ns);
         packet->dts_ns = packet->pts_ns;                                     // DTS = PTS（无 B 帧）
-        // 帧时长：当前 PTS 减去上一帧 PTS，首帧使用默认时长
-        packet->duration_ns = last_pts_ns > 0 ? packet->pts_ns - last_pts_ns : default_duration;
+        packet->duration_ns = default_duration;                              // 恒定 1/fps 帧时长
+        packet->capture_mono_ns = frame.capture_mono_ns;                     // 保留采集时钟用于延迟统计
+        packet->capture_real_ms = frame.capture_real_ms;                     // 保留墙上时钟用于事件关联
         packet->key_frame = key_frame;                                       // 是否为 IDR 关键帧
         packet->frame_id = frame.frame_id;                                   // 保留帧 ID
         last_pts_ns = packet->pts_ns;                                        // 更新上一帧 PTS
@@ -362,17 +387,19 @@ void EncodedMediaService::rtspLoop() {
             if (!disconnected_event_sent) {
                 // 触发录像事件：RTSP 断线（可用于标记录像中的异常时段）
                 recorder_.trigger(recording::Event{recording::EventType::RtspDisconnected,
-                    packet->pts_ns, 0, 1.0F, -1});
+                    packet->capture_mono_ns, packet->capture_real_ms, 1.0F, -1});
                 disconnected_event_sent = true;                                 // 避免重复触发
             }
         } else {
             // 写入成功：更新端到端延迟（采集到推流完成）
             const int64_t sent_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
-            if (packet->pts_ns > 0 && sent_now_ns >= packet->pts_ns) {
-                last_frame_age_ms_.store((sent_now_ns - packet->pts_ns) / 1000000LL);
+            if (packet->capture_mono_ns > 0 && sent_now_ns >= packet->capture_mono_ns) {
+                last_frame_age_ms_.store(
+                    (sent_now_ns - packet->capture_mono_ns) / 1000000LL);
             }
             sent_rate_.tick();                                                 // 更新推流帧率统计
+            sent_frames_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 }

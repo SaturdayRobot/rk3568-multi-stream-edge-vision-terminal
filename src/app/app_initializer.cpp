@@ -10,6 +10,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -51,9 +52,14 @@ bool retry(Pipeline& pipeline, const char* name,
     return false;
 }
 
-// 视频流 ID 常量：用于数据库记录区分及推理回调路由
-constexpr int STREAM_ID_EXTERNAL_RTSP = 1;
-constexpr int STREAM_ID_IMX415 = 2;
+constexpr std::array<const char*, pipeline::kExternalRtspSourceCount>
+    EXTERNAL_RTSP_CONFIG_SECTIONS{{
+        "video_source_external",
+        "video_source_external_2",
+        "video_source_external_3",
+        "video_source_external_4",
+        "video_source_external_5",
+    }};
 
 // =============================================================================
 // parseModelMask —— 解析逗号分隔的模型名称为位掩码
@@ -97,10 +103,46 @@ void publishDmaFrameToHub(AppContext& context,
 
 // =============================================================================
 // loadConfigPath —— 配置路径解析：环境变量 EDGE_SENSOR_CONFIG 优先，回退默认路径
+// 默认使用 ./config/ 相对于运行目录（与可执行文件同目录）
 // =============================================================================
 std::string loadConfigPath() {
     const char* cfg_env = std::getenv("EDGE_SENSOR_CONFIG");
-    return cfg_env ? cfg_env : "../config/sensors.ini";
+    if (cfg_env && *cfg_env) return cfg_env;
+
+    // 兼容从部署根目录和 bin/ 目录直接启动两种工作目录。
+    for (const char* candidate : {"./config/sensors.ini", "../config/sensors.ini"}) {
+        std::ifstream file(candidate);
+        if (file.good()) return candidate;
+    }
+    return "./config/sensors.ini";
+}
+
+// 配置中的资源路径以部署根目录为基准；同时兼容旧配置中的 ../model 路径。
+// 先保留当前工作目录下的有效路径，再尝试 config/ 的父目录，避免改变已有部署布局。
+std::string resolveConfigAssetPath(const std::string& cfg_path,
+                                   const std::string& configured_path) {
+    if (configured_path.empty() ||
+        std::filesystem::path(configured_path).is_absolute()) {
+        return configured_path;
+    }
+
+    const std::filesystem::path configured(configured_path);
+    const std::filesystem::path config_file(cfg_path);
+    const std::filesystem::path config_dir = config_file.parent_path();
+    const std::filesystem::path deploy_root = config_dir.parent_path();
+
+    const std::array<std::filesystem::path, 3> candidates{{
+        configured,
+        config_dir / configured,
+        deploy_root / configured,
+    }};
+    for (const auto& candidate : candidates) {
+        std::error_code error;
+        if (std::filesystem::is_regular_file(candidate, error)) {
+            return candidate.lexically_normal().string();
+        }
+    }
+    return configured_path;
 }
 
 // =============================================================================
@@ -228,19 +270,27 @@ void validateDefaultMosaicTopology(const AppContext& context) {
         return;
     }
 
-    std::vector<const char*> missing_sources;
-    if (!context.external_rtsp_pipeline) missing_sources.push_back("external_rtsp");
+    std::vector<std::string> missing_sources;
+    for (size_t i = 0; i < context.external_rtsp_pipelines.size(); ++i) {
+        if (context.external_rtsp_cfgs[i].enable &&
+            !context.external_rtsp_pipelines[i]) {
+            missing_sources.push_back("camera" + std::to_string(i + 1));
+        }
+    }
     if (context.imx415_cfg.enable && !context.imx415_pipeline) missing_sources.push_back("imx415");
 
     if (missing_sources.empty()) {
-        const int expected_sources = context.imx415_cfg.enable ? 2 : 1;
-        std::cout << "[TopologyCheck] mosaic default topology ready: "
-                  << expected_sources << " source pipeline(s) are running" << std::endl;
+        size_t expected_sources = context.imx415_cfg.enable ? 1 : 0;
+        for (const auto& cfg : context.external_rtsp_cfgs) {
+            if (cfg.enable) ++expected_sources;
+        }
+        std::cout << "[TopologyCheck] 2x3 mosaic topology ready: "
+                  << expected_sources << "/6 source pipeline(s) are running" << std::endl;
         return;
     }
 
     std::cerr << "[TopologyCheck] upstream video pipelines are missing:";
-    for (const char* name : missing_sources) std::cerr << ' ' << name;
+    for (const auto& name : missing_sources) std::cerr << ' ' << name;
     std::cerr << std::endl;
 }
 
@@ -361,6 +411,10 @@ bool AppInitializer::initialize(AppContext& context) {
     // ---- 步骤 4：帧汇聚中心（多管线帧的中转站） ----
     context.frame_hub = std::make_shared<pipeline::FrameHub>();
 
+    // ---- 步骤 4b：调度器与 Worker（SCH-012~017）----
+    // 在视频管线启动前初始化，使能集中调度
+    initInferenceSchedulerAndWorker(context);
+
     // ---- 步骤 5：初始化各视频管线 ----
     auto inference_writer = createInferenceWriter(context);
     initVideoPipelines(context, cfg_path, inference_writer);
@@ -385,9 +439,21 @@ void AppInitializer::shutdown(AppContext& context) {
     // 先停最下游，确保不再有RGA任务读取采集DMA缓冲。
     if (context.mosaic_pipeline) context.mosaic_pipeline->stop();
     // 再停生产者；V4L2租约状态会先失效，残留快照随后clear时不会对关闭FD执行QBUF。
-    if (context.external_rtsp_pipeline) context.external_rtsp_pipeline->stop();
+    for (auto& pipeline : context.external_rtsp_pipelines) {
+        if (pipeline) pipeline->stop();
+    }
     if (context.imx415_pipeline) context.imx415_pipeline->stop();
     if (context.frame_hub) context.frame_hub->clear();
+
+    // 停止调度器和 Worker（SCH-012~017）
+    if (context.inference_worker) {
+        context.inference_worker->stop();
+        context.inference_worker.reset();
+    }
+    if (context.inference_scheduler) {
+        context.inference_scheduler->stop();
+        context.inference_scheduler.reset();
+    }
 
     // 共享推理服务必须在所有管线 stop 之后释放（管线推理线程依赖此服务）
     if (context.inference_service) {
@@ -423,8 +489,12 @@ void AppInitializer::printConfigSummary(const std::string& cfg_path) {
     std::cout << "\n========== Config Summary (effective) ==========" << std::endl;
     std::cout << "  Config file : " << cfg_path << std::endl;
 
-    std::cout << "  [external_rtsp] enable=" << cfg.getBool("video_source_external", "enable", false)
-              << "  url=" << cfg.getString("video_source_external", "url", "-") << std::endl;
+    for (size_t i = 0; i < EXTERNAL_RTSP_CONFIG_SECTIONS.size(); ++i) {
+        const char* section = EXTERNAL_RTSP_CONFIG_SECTIONS[i];
+        std::cout << "  [camera" << (i + 1) << "]       enable="
+                  << cfg.getBool(section, "enable", false)
+                  << "  url=" << cfg.getString(section, "url", "-") << std::endl;
+    }
     std::cout << "  [imx415]        enable=" << cfg.getBool("video_source_imx415", "enable", false)
               << "  device=" << cfg.getString("video_source_imx415", "device", "-") << std::endl;
 
@@ -448,7 +518,10 @@ void AppInitializer::printConfigSummary(const std::string& cfg_path) {
 
     std::cout << "  [storage]       enable=" << cfg.getBool("storage", "enable", false)
               << "  wal=" << cfg.getBool("storage", "wal", false)
-              << "  batch=" << cfg.getInt("storage", "write_batch_size", 0) << std::endl;
+              << "  batch=" << cfg.getInt("storage", "write_batch_size", 0)
+              << "  queue=" << cfg.getInt("storage", "write_queue_capacity", 256)
+              << "  queue_kb=" << cfg.getInt("storage", "write_queue_max_kb", 4096)
+              << std::endl;
 
     bool tls_insecure = cfg.getBool("mqtt", "tls_insecure", false);
     std::cout << "  [mqtt]          enable=" << cfg.getBool("mqtt", "enable", false)
@@ -459,7 +532,7 @@ void AppInitializer::printConfigSummary(const std::string& cfg_path) {
     }
 
     std::cout << "  [mosaic]        enable=" << cfg.getBool("mosaic_stream", "enable", false)
-              << "  layout=" << cfg.getString("mosaic_stream", "input_mode", "side_by_side")
+              << "  layout=" << cfg.getString("mosaic_stream", "input_mode", "grid_2x3")
               << "  output_url=" << cfg.getString("stream_output", "url", "") << std::endl;
     std::cout << "=================================================\n" << std::endl;
 }
@@ -500,9 +573,9 @@ void AppInitializer::initMqtt(AppContext& context, const std::string& cfg_path) 
 
 // =============================================================================
 // initInferenceService —— 初始化全局共享推理服务
-// 加载三模型架构（COCO / FireSmoke / PPE）的 RKNN 文件到 NPU
-// 通过 source_model_masks 控制每路视频使用哪些模型
-// stream_class_filter 按流过滤检测类别：A路只关注person+PPE，B路关注猫狗+火焰
+// 当前加载 COCO/person + PPE；FireSmoke 槽位仅在配置提供模型路径时加载
+// 通过 policy_model_masks 控制两类视频策略使用哪些模型
+// policy_class_filter 按策略过滤检测类别：五路 RTSP 与 IMX415 都只关注 person+PPE
 // 将温控管理器注入推理服务，实现"高温自动跳帧"的闭环热保护
 // =============================================================================
 void AppInitializer::initInferenceService(AppContext& context, const std::string& cfg_path) {
@@ -514,31 +587,49 @@ void AppInitializer::initInferenceService(AppContext& context, const std::string
 
     pipeline::InferenceServiceConfig svc_cfg;
 
-    // Model 0: YOLOv8n-COCO (80类) — A路人员检测 + B路猫狗检测
+    // Model 0: YOLOv8n-COCO (80类) — 六路都只保留 person
     svc_cfg.models[0] = {
         "coco",
-        cfg.getString("visible_inference", "model_coco", "../model/yolov8n_coco_int8.rknn"),
-        cfg.getString("visible_inference", "label_coco", "../model/labels/coco_trimmed.txt"),
+        resolveConfigAssetPath(
+            cfg_path,
+            cfg.getString("visible_inference", "model_coco",
+                          "../model/yolov8n_coco_int8.rknn")),
+        resolveConfigAssetPath(
+            cfg_path,
+            cfg.getString("visible_inference", "label_coco",
+                          "../model/labels/coco_trimmed.txt")),
         80,
-        {{ std::set<int>{0}, std::set<int>{15, 16} }}  // A路:person(0), B路:cat(15)/dog(16)
+        {{ std::set<int>{0}, std::set<int>{0} }}  // 五路 RTSP 与 IMX415 均保留 person(0)
     };
 
     // Model 1: YOLOv8n Fire/Smoke (2类) — 二分类轻量模型
     svc_cfg.models[1] = {
         "fire",
-        cfg.getString("visible_inference", "model_fire", "../model/yolov8n_fire_smoke_int8.rknn"),
-        cfg.getString("visible_inference", "label_fire", "../model/labels/fire_smoke_labels.txt"),
+        resolveConfigAssetPath(
+            cfg_path,
+            cfg.getString("visible_inference", "model_fire",
+                          "../model/yolov8n_fire_smoke_int8.rknn")),
+        resolveConfigAssetPath(
+            cfg_path,
+            cfg.getString("visible_inference", "label_fire",
+                          "../model/labels/fire_smoke_labels.txt")),
         2,
         {{ std::set<int>{}, std::set<int>{} }}  // 全部保留
     };
 
-    // Model 2: YOLOv8n SH17-PPE (17类→过滤为2类) — A路PPE检测
+    // Model 2: YOLOv8n SH17-PPE (17类→过滤为2类) — 六路 PPE 检测
     svc_cfg.models[2] = {
         "ppe",
-        cfg.getString("visible_inference", "model_ppe", "../model/yolov8n_sh17_ppe_int8.rknn"),
-        cfg.getString("visible_inference", "label_ppe", "../model/labels/sh17_ppe_trimmed.txt"),
+        resolveConfigAssetPath(
+            cfg_path,
+            cfg.getString("visible_inference", "model_ppe",
+                          "../model/yolov8n_sh17_ppe_int8.rknn")),
+        resolveConfigAssetPath(
+            cfg_path,
+            cfg.getString("visible_inference", "label_ppe",
+                          "../model/labels/sh17_ppe_trimmed.txt")),
         17,
-        {{ std::set<int>{10, 15}, std::set<int>{} }}  // A路:helmet(10)/safety-suit(15), B路不启用
+        {{ std::set<int>{10, 15}, std::set<int>{10, 15} }}  // 六路均保留 helmet/safety-suit
     };
 
     // 后处理阈值：confidence_threshold 越低检出越多但误报增加
@@ -555,16 +646,16 @@ void AppInitializer::initInferenceService(AppContext& context, const std::string
     svc_cfg.models[2].nms_threshold = static_cast<float>(
         cfg.getDouble("visible_inference", "ppe_nms_iou", 0.45));
 
-    // 每路视频的模型位掩码：控制该路使用哪些模型
-    svc_cfg.source_model_masks[0] = parseModelMask(
+    // 两类配置策略的模型位掩码：控制该类视频使用哪些模型
+    svc_cfg.policy_model_masks[0] = parseModelMask(
         cfg.getString("visible_inference", "external_models", "coco,ppe"));
-    svc_cfg.source_model_masks[1] = parseModelMask(
-        cfg.getString("visible_inference", "imx415_models", "coco,fire"));
+    svc_cfg.policy_model_masks[1] = parseModelMask(
+        cfg.getString("visible_inference", "imx415_models", "coco,ppe"));
 
     // 每帧最多运行的模型数：避免单帧过度占用 NPU
-    svc_cfg.source_models_per_frame[0] = std::max(1,
+    svc_cfg.policy_models_per_frame[0] = std::max(1,
         cfg.getInt("visible_inference", "external_models_per_frame", 1));
-    svc_cfg.source_models_per_frame[1] = std::max(1,
+    svc_cfg.policy_models_per_frame[1] = std::max(1,
         cfg.getInt("visible_inference", "imx415_models_per_frame", 1));
 
     context.inference_service = std::make_shared<pipeline::InferenceService>();
@@ -575,6 +666,57 @@ void AppInitializer::initInferenceService(AppContext& context, const std::string
         // 关键：将温控管理器注入推理服务，实现高温降载保护闭环
         context.inference_service->setThermalManager(&context.thermal_manager);
     }
+}
+
+// =============================================================================
+// initInferenceSchedulerAndWorker —— 初始化集中调度器和 NPU Worker（SCH-012~017）
+// 必须在 InferenceService 初始化之后调用
+// =============================================================================
+bool AppInitializer::initInferenceSchedulerAndWorker(AppContext& context) {
+    if (!context.inference_service || !context.inference_service->isReady()) {
+        std::cerr << "[Scheduler] InferenceService not ready; scheduler disabled\n";
+        return false;
+    }
+
+    // 1. 创建并启动调度器
+    context.inference_scheduler = std::make_unique<pipeline::InferenceScheduler>();
+    if (!context.inference_scheduler->start({})) {
+        std::cerr << "[Scheduler] failed to start\n";
+        context.inference_scheduler.reset();
+        return false;
+    }
+
+    // 2. 创建结果存储
+    context.result_store = std::make_shared<pipeline::ResultStore>();
+
+    // 3. 创建 RKNN executor 闭包
+    auto rknn_executor = [](std::shared_ptr<pipeline::InferenceService> svc) {
+        return [svc](const pipeline::InferenceJob& job,
+                     detect_result_group_t& detections) -> bool {
+            if (!svc) return false;
+            return svc->executeJob(job, detections);
+        };
+    }(context.inference_service);
+
+    // 4. 创建并启动 Worker
+    context.inference_worker = std::make_unique<pipeline::NpuInferenceWorker>();
+    pipeline::NpuInferenceWorkerConfig worker_config;
+    worker_config.maximum_idle_wait_ms = 20;  // 20ms idle wait for responsiveness
+
+    if (!context.inference_worker->start(
+            context.inference_scheduler.get(),
+            context.result_store.get(),
+            std::move(rknn_executor),
+            worker_config)) {
+        std::cerr << "[Scheduler] failed to start NPU worker\n";
+        context.inference_worker.reset();
+        context.inference_scheduler->stop();
+        return false;
+    }
+
+    std::cout << "[Scheduler] started with capacity="
+              << context.inference_scheduler->capacity() << "\n";
+    return true;
 }
 
 // =============================================================================
@@ -590,41 +732,61 @@ void AppInitializer::initVideoPipelines(AppContext& context, const std::string& 
 }
 
 // =============================================================================
-// initExternalRtspPipeline —— 初始化外部 RTSP 拉流管线（A路）
-// 流程：加载配置 -> 实例化管线 -> 注入推理服务 -> 绑定推理回调/帧推送回调 -> 启动
+// initExternalRtspPipeline —— 初始化 5 路 Windows MediaMTX RTSP 拉流管线
+// 每路拥有独立解码/处理线程，并共享全局 InferenceService。
 // =============================================================================
 template<typename InferenceWriter>
 void AppInitializer::initExternalRtspPipeline(AppContext& context, const std::string& cfg_path,
                                                InferenceWriter inference_writer) {
-    pipeline::VisibleRtspPipelineConfig external_cfg;
-    if (!pipeline::VisibleRtspPipeline::loadFromIni(cfg_path, external_cfg, "video_source_external")
-        || !external_cfg.enable) return;
+    for (size_t i = 0; i < EXTERNAL_RTSP_CONFIG_SECTIONS.size(); ++i) {
+        const auto stream_id = pipeline::streamIdFromExternalIndex(i);
+        if (!stream_id) {
+            std::cerr << "[Camera" << (i + 1)
+                      << "] invalid stream identity; pipeline disabled\n";
+            continue;
+        }
 
-    context.external_rtsp_cfg = external_cfg;
-    context.external_rtsp_pipeline = std::make_unique<pipeline::VisibleRtspPipeline>(external_cfg);
+        pipeline::VisibleRtspPipelineConfig external_cfg;
+        if (!pipeline::VisibleRtspPipeline::loadFromIni(
+                cfg_path, external_cfg, EXTERNAL_RTSP_CONFIG_SECTIONS[i])) {
+            std::cerr << "[Camera" << (i + 1) << "] failed to load configuration\n";
+            continue;
+        }
+        if (!external_cfg.enable) continue;
 
-    // 注入全局共享 NPU 推理引擎（多个管线共享同一 InferenceService，节省 NPU 资源）
-    if (context.inference_service) {
-        context.external_rtsp_pipeline->setInferenceService(context.inference_service.get());
-    }
+        context.external_rtsp_cfgs[i] = external_cfg;
 
-    // 流 ID=1：用于数据库统计溯源和推理回调路由
-    context.external_rtsp_pipeline->setStreamId(STREAM_ID_EXTERNAL_RTSP);
+        auto& stream_pipeline = context.external_rtsp_pipelines[i];
+        stream_pipeline = std::make_unique<pipeline::VisibleRtspPipeline>(external_cfg);
+        if (context.inference_service) {
+            stream_pipeline->setInferenceService(context.inference_service.get());
+        }
+        if (context.inference_scheduler && context.result_store) {
+            stream_pipeline->setInferenceSchedulerAndResultStore(
+                context.inference_scheduler.get(), context.result_store.get());
+        }
 
-    // 推理结果回调：经闭包链 -> 异步分发器落库 + Mosaic 检测事件推送
-    context.external_rtsp_pipeline->setInferenceCallback(inference_writer(STREAM_ID_EXTERNAL_RTSP));
+        const pipeline::FrameSource frame_source =
+            pipeline::externalRtspFrameSource(i);
+        stream_pipeline->setStreamId(*stream_id);
+        stream_pipeline->setInferenceCallback(inference_writer(
+            static_cast<int>(pipeline::stableStreamValue(*stream_id))));
+        stream_pipeline->setFrameCallback(
+            [&context, frame_source](
+                const pipeline::FrameHub::DmaFrame& frame,
+                std::chrono::system_clock::time_point ts,
+                int64_t mono_ns,
+                const pipeline::FrameHub::FrameOverlay& overlay) {
+                publishDmaFrameToHub(
+                    context, frame_source, frame, ts, mono_ns, overlay);
+            });
 
-    // 帧推送回调：处理后帧 -> FrameHub（供 Mosaic 拼接消费）
-    //lambda表达式：回调函数Callback_func([参数捕获列表](回调参数列表){code 回调函数本体})
-    context.external_rtsp_pipeline->setFrameCallback(
-        [&context](const pipeline::FrameHub::DmaFrame& frame, std::chrono::system_clock::time_point ts,
-                   int64_t mono_ns, const pipeline::FrameHub::FrameOverlay& overlay) {
-            publishDmaFrameToHub(context, pipeline::FrameSource::ExternalRtsp, frame, ts, mono_ns, overlay);
-        });
-
-    if (!pipeline_start(context.external_rtsp_pipeline) &&
-        !retry(context.external_rtsp_pipeline, "ExternalRtsp")) {
-        context.external_rtsp_pipeline.reset();
+        const std::string pipeline_name = "Camera" + std::to_string(i + 1);
+        const bool started = pipeline_start(stream_pipeline) ||
+            retry(stream_pipeline, pipeline_name.c_str());
+        if (!started) {
+            stream_pipeline.reset();
+        }
     }
 }
 
@@ -646,7 +808,12 @@ void AppInitializer::initImx415Pipeline(AppContext& context, const std::string& 
     context.imx415_pipeline = std::make_unique<pipeline::V4l2CameraPipeline>(config);
 
     context.imx415_pipeline->setInferenceService(context.inference_service.get());
-    context.imx415_pipeline->setInferenceCallback(inference_writer(STREAM_ID_IMX415));
+    if (context.inference_scheduler && context.result_store) {
+        context.imx415_pipeline->setInferenceSchedulerAndResultStore(
+            context.inference_scheduler.get(), context.result_store.get());
+    }
+    context.imx415_pipeline->setInferenceCallback(inference_writer(
+        static_cast<int>(pipeline::stableStreamValue(pipeline::StreamId::Imx415))));
     context.imx415_pipeline->setFrameCallback(
         [&context](const pipeline::FrameHub::DmaFrame& frame, std::chrono::system_clock::time_point ts,
                    int64_t mono_ns, const pipeline::FrameHub::FrameOverlay& overlay) {

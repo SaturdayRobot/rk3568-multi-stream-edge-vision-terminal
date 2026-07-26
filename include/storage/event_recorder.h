@@ -1,19 +1,21 @@
 #pragma once
 
 #include <atomic>       // 原子操作，用于无锁状态标志
+#include <array>        // 固定容量事件 drain scratch
 #include <chrono>       // 高精度时间（用于时间戳计算）
 #include <cstdint>      // 定宽整数类型
 #include <deque>        // 双端队列，用于环形缓冲区和待处理事件队列
 #include <functional>   // std::function，用于录制完成回调
 #include <memory>       // 智能指针 std::unique_ptr / std::shared_ptr
 #include <mutex>        // 互斥锁，保护事件队列等共享数据
-#include <set>          // 集合，用于记录当前片段包含的事件类型
 #include <string>       // 标准字符串
 #include <thread>       // std::thread，工作线程
 #include <unordered_map> // 哈希表，用于每个事件类型的检测历史
 #include <vector>       // 动态数组，用于编解码头信息
 
-#include "pipeline/bounded_queue.hpp"  // 有界阻塞队列，用于编码包的生产-消费模型
+#include "pipeline/bounded_queue.hpp"  // 有界丢旧队列，用于编码包的生产-消费模型
+#include "storage/recorder_lifecycle_state.hpp"
+#include "utils/fixed_ring_buffer.hpp" // 不扩容的固定环形池
 
 namespace recording {
 
@@ -47,10 +49,14 @@ const char* eventTypeName(EventType type);
 // 表示从编码器输出的单个 H.264/H.265 编码帧数据包
 // ============================================================================
 struct EncodedPacket {
-    std::shared_ptr<std::vector<uint8_t>> data; // 编码后的帧数据（共享指针，避免拷贝）
+    // EncodedPacket 本身已通过 shared_ptr 在录像/RTSP 间共享，payload 无需再套
+    // 一层 shared_ptr。编码 vector 移入后不会复制码流。
+    std::vector<uint8_t> data;
     int64_t pts_ns = 0;         // 显示时间戳（Presentation TimeStamp），单位纳秒
     int64_t dts_ns = 0;         // 解码时间戳（Decode TimeStamp），单位纳秒
     int64_t duration_ns = 0;    // 帧持续时间，单位纳秒
+    int64_t capture_mono_ns = 0; // 原始采集单调时钟，用于延迟统计，不参与媒体时钟
+    int64_t capture_real_ms = 0; // 原始采集墙上时钟毫秒，用于事件关联
     bool key_frame = false;     // 是否为关键帧（IDR 帧），用于作为录像切割边界
     uint64_t frame_id = 0;      // 帧序号，自增唯一标识
 };
@@ -77,8 +83,12 @@ struct RecorderConfig {
     int post_seconds = 5;           // 事件后录制时长（秒），到期后停止当前录制
     int cache_seconds = 5;          // 环形缓冲区最长缓存时长（秒），控制内存占用
     int packet_queue_size = 512;    // 编码包队列容量，超过则丢弃旧包防止内存溢出
+    int pending_event_capacity = 64; // 待处理事件固定池容量，满时合并或丢最旧
+    int ring_packet_capacity = 512;  // 预录环形池包数硬上限
+    int ring_max_mb = 64;            // 预录 payload 字节硬上限（MiB）
     int confirm_window = 5;         // 检测确认窗口大小（帧数），用于防抖过滤误检
     int confirm_min_positive = 3;   // 确认窗口内最少正向帧数，达到此阈值才确认为真事件
+    int max_clip_seconds = 60;      // 单个事件片段最长时长，防止持续告警无限增长
     std::string output_dir = "../data/records"; // 录像文件输出目录
     int max_files = 200;            // 最大保留文件数，超出则按时间顺序删除最旧文件
     int max_storage_mb = 4096;      // 最大存储空间（MB），超出触发清理
@@ -119,7 +129,7 @@ public:
     // 录制完成回调类型：当一段录像完成（无论成功或失败）时调用，传递元数据
     using CompletionCallback = std::function<void(const RecordingMetadata&)>;
 
-    // 构造函数：传入配置，初始化编码包队列（有界阻塞队列）
+    // 构造函数：传入配置，初始化编码包队列（满时丢旧，不反压编码线程）
     explicit EventRecorder(RecorderConfig config);
     // 析构函数：自动停止录像并等待工作线程退出
     ~EventRecorder();
@@ -153,8 +163,17 @@ public:
 
     // 获取队列丢弃的编码包数量（用于监控队列溢出情况）
     uint64_t droppedPackets() const { return packet_queue_.dropCount(); }
+    uint64_t droppedEvents() const { return dropped_events_.load(); }
+    uint64_t coalescedEvents() const { return coalesced_events_.load(); }
+    uint64_t droppedRingPackets() const { return dropped_ring_packets_.load(); }
+    uint64_t droppedRingBytes() const { return dropped_ring_bytes_.load(); }
+    uint64_t ringBytes() const { return ring_bytes_metric_.load(); }
 
 private:
+    static constexpr size_t kMaxPacketQueueCapacity = 4096;
+    static constexpr size_t kMaxPendingEventCapacity = 256;
+    static constexpr size_t kMaxRingPacketCapacity = 2048;
+
     // Muxer 内部类：封装 FFmpeg MP4 复用器操作（打开/写入帧/关闭）
     class Muxer;
     // 工作线程主循环：从队列中消费编码包和事件，执行录像启停逻辑
@@ -171,32 +190,39 @@ private:
     void finishRecording(bool complete);
     // 修剪环形缓冲区：按 cache_seconds 配置移除超出时间窗口的旧帧，控制内存占用
     void trimRing();
+    bool enqueueEventLocked(const Event& event);
+    bool appendRingPacket(const std::shared_ptr<EncodedPacket>& packet);
+    void dropRingFront(bool capacity_drop);
+    void clearRing();
     // 清理存储目录中的旧文件：按文件数、总大小、空闲空间三个条件触发删除
     void cleanupRetention();
 
     RecorderConfig config_;                              // 录像器配置（含所有可调参数）
-    pipeline::BoundedQueue<std::shared_ptr<EncodedPacket>> packet_queue_; // 编码包有界阻塞队列
+    pipeline::BoundedQueue<std::shared_ptr<EncodedPacket>> packet_queue_; // 编码包有界丢旧队列
     std::atomic<bool> running_{false};                   // 运行状态标志（原子变量，线程安全）
     std::thread worker_;                                 // 工作线程句柄
 
     std::mutex event_mutex_;                             // 保护事件相关数据的互斥锁
-    std::deque<Event> pending_events_;                   // 待处理事件队列（由外部线程推入，工作线程消费）
-    std::unordered_map<EventType, std::deque<bool>> detection_history_; // 每种事件类型的检测历史（滑动窗口）
-    std::unordered_map<EventType, bool> detection_latched_; // 每种事件类型的锁存状态（防止重复触发）
+    utils::FixedRingBuffer<Event, kMaxPendingEventCapacity> pending_events_;
+    std::array<Event, kMaxPendingEventCapacity> event_drain_scratch_{};
+    // key = (事件类型, camera_id)。锁存后只有完整阴性窗口才允许再次触发。
+    std::unordered_map<uint64_t, std::deque<bool>> detection_history_;
+    std::unordered_map<uint64_t, bool> detection_latched_;
 
-    std::deque<std::shared_ptr<EncodedPacket>> ring_;    // 环形缓冲区（按 PTS 排序的编码包历史）
+    utils::FixedRingBuffer<std::shared_ptr<EncodedPacket>,
+                           kMaxRingPacketCapacity> ring_;
+    size_t ring_bytes_ = 0;
+    size_t ring_bytes_capacity_ = 0;
+    std::atomic<uint64_t> dropped_events_{0};
+    std::atomic<uint64_t> coalesced_events_{0};
+    std::atomic<uint64_t> dropped_ring_packets_{0};
+    std::atomic<uint64_t> dropped_ring_bytes_{0};
+    std::atomic<uint64_t> ring_bytes_metric_{0};
     std::vector<uint8_t> codec_header_;                   // H.264 编解码头（SPS + PPS 数据）
     int width_ = 0;                                      // 视频帧宽度（像素）
     int height_ = 0;                                     // 视频帧高度（像素）
-    bool recording_ = false;                             // 当前是否正在录制
-    bool start_requested_ = false;                       // 是否已请求开始录制（在下一个关键帧处启动）
-    int64_t trigger_mono_ns_ = 0;                        // 触发事件的单调时钟纳秒值（用于回溯计算）
-    int64_t deadline_mono_ns_ = 0;                       // 录制截止的单调时钟纳秒值（到达后停止录制）
-    int64_t trigger_real_ms_ = 0;                        // 触发事件的真实时间毫秒值（用于文件命名）
-    int64_t clip_start_real_ms_ = 0;                     // 片段开始的真实时间毫秒值（用于元数据）
-    std::set<EventType> event_types_;                    // 当前片段中涉及的事件类型集合
+    RecorderLifecycleState<EventType> lifecycle_;        // stop/start 边界统一清理录像状态
     std::unique_ptr<Muxer> muxer_;                       // FFmpeg MP4 复用器实例（独占所有权）
-    std::string final_path_;                             // 录制文件的最终目标路径
     CompletionCallback completion_callback_;              // 录制完成回调函数
 };
 
