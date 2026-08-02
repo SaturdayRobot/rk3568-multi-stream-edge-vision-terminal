@@ -18,10 +18,23 @@ namespace utils {
  * All descriptors, pointer views, offsets, and tensor storage are allocated
  * once by initialize(). prepare() only restores descriptor fields that an
  * RKNN Runtime call is allowed to update; it never allocates.
+ *
+ * This keeps the steady-state inference path out of RKNN's output allocator.
+ * The same object is used for every frame of one model context: prepare()
+ * rebuilds the rknn_output array before rknn_outputs_get(), postprocess reads
+ * pointerView(), and rknn_outputs_release() releases the runtime side while
+ * this owner keeps the storage alive for the next frame.
  */
 class RknnPreallocatedOutputs {
 public:
+    // RKNN DMA/cache operations are happier when tensor slices start on a cache
+    // line boundary. The alignment also gives postprocess stable addresses that
+    // tests can assert across frames.
     static constexpr std::size_t kBufferAlignment = 64;
+
+    // Defensive cap for corrupt or unexpected model descriptors. Real YOLO
+    // models use far fewer outputs; accepting an unbounded count would recreate
+    // the allocator risk this helper is meant to remove.
     static constexpr std::uint32_t kMaxOutputCount = 64;
     static constexpr std::size_t kDefaultTotalLimit =
         static_cast<std::size_t>(128) * 1024 * 1024;
@@ -51,6 +64,10 @@ public:
             std::size_t total = 0;
 
             for (std::uint32_t index = 0; index < count; ++index) {
+                // logical is the bytes postprocess must be able to read.
+                // required additionally honors size_with_stride for quantized
+                // outputs, because RKNN may write padding beyond the compact
+                // tensor payload.
                 const auto logical = logicalBytes(attributes[index], want_float);
                 const auto required = requiredBytes(attributes[index], want_float);
                 if (logical == 0 || required < logical ||
@@ -91,6 +108,9 @@ public:
             descriptors_.resize(count);
             pointer_view_.resize(count);
 
+            // pointer_view_ is deliberately separate from descriptors_: RKNN may
+            // rewrite rknn_output fields during outputs_get(), while postprocess
+            // needs the original stable slice addresses.
             for (std::uint32_t index = 0; index < count; ++index) {
                 pointer_view_[index] = storage_.get() + offsets_[index];
             }
@@ -116,6 +136,8 @@ public:
     rknn_output* prepare() noexcept {
         if (!valid()) return nullptr;
         for (std::size_t index = 0; index < descriptors_.size(); ++index) {
+            // Recreate the descriptor every frame. This clears any field changes
+            // from the previous RKNN call without touching owned tensor storage.
             rknn_output descriptor{};
             descriptor.want_float = want_float_ ? 1 : 0;
             descriptor.is_prealloc = 1;
@@ -131,6 +153,9 @@ public:
         if (!valid()) return false;
         for (std::size_t index = 0; index < descriptors_.size(); ++index) {
             const auto& descriptor = descriptors_[index];
+            // Fail closed if Runtime stops honoring caller-preallocated output
+            // buffers. Accept only size adjustments that stay within the slice
+            // we allocated and still cover the logical tensor payload.
             if (descriptor.want_float != (want_float_ ? 1 : 0) ||
                 descriptor.is_prealloc != 1 ||
                 descriptor.index != index ||
@@ -176,6 +201,9 @@ public:
                                      bool want_float) noexcept {
         const auto logical = logicalBytes(attribute, want_float);
         if (logical == 0) return 0;
+        // Float output asks RKNN to dequantize into float elements, so n_elems
+        // defines the allocation. Quantized output must also reserve
+        // size_with_stride when RKNN reports padded tensor storage.
         if (want_float) return logical;
         return std::max(logical,
                         static_cast<std::size_t>(attribute.size_with_stride));

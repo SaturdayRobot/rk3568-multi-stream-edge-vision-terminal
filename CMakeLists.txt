@@ -205,7 +205,6 @@ add_executable(${APP_NAME}
     ${PROJECT_ROOT}/src/inference/scheduling/npu_inference_worker.cpp
     ${PROJECT_ROOT}/src/inference/runtime/inference_service.cpp
     ${PROJECT_ROOT}/src/inference/results/detection_result_cache.cpp
-    ${PROJECT_ROOT}/src/inference/results/inference_result_collection.cpp
     ${PROJECT_ROOT}/src/inference/results/result_store.cpp
     ${PROJECT_ROOT}/src/inference/postprocess/postprocess.cpp
 

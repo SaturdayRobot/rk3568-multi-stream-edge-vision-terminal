@@ -1,0 +1,57 @@
+task_id: INF-001
+title: Remove legacy InferenceService core path
+owner: codex
+reviewer: independent-agent-required
+status: READY_FOR_REVIEW
+
+depends_on: []
+
+scope:
+  - Remove unused InferenceService::executeInferenceCore fallback logic.
+  - Remove deprecated infer()/inferFromFd() public entry points that only call the legacy core.
+  - Remove policy_models_per_frame runtime plumbing that only served the legacy core.
+  - Keep the scheduler -> NpuInferenceWorker -> executeJob() production path unchanged.
+
+allowed_files:
+  - include/inference/runtime/inference_service.h
+  - CMakeLists.txt
+  - src/inference/runtime/inference_service.cpp
+  - src/app/app_services.cpp
+  - src/video/input/v4l2_camera_pipeline.cpp
+  - config/sensors.ini
+  - scripts/wsl/validate_six_stream_inference.sh
+  - docs/ARCHITECTURE.md
+  - docs/DEPLOYMENT.md
+  - docs/learning/04_inference_scheduler_result_store.md
+  - docs/task_cards/INF-001-remove-legacy-inference-core.yaml
+
+forbidden:
+  - InferenceScheduler scheduling behavior.
+  - NpuInferenceWorker execution loop behavior.
+  - RTSP/V4L2 job submission semantics.
+  - Model paths, thresholds, input sizes, output FPS, bitrate, or quantization.
+
+acceptance:
+  - No repository call sites remain for infer(), inferFromFd(), or executeInferenceCore().
+  - Production inference still compiles through executeJob().
+  - Scheduler/worker/pipeline task submission code remains behaviorally unchanged.
+
+test_commands:
+  - cmake --build build-aarch64-rk3568 --target rk3568_inspection_terminal -j2
+
+board_test:
+  required: false
+  device: ""
+
+evidence:
+  - diff: remove legacy InferenceService aggregate core and deprecated entry points.
+  - build_log: cmake --build build-aarch64-rk3568 --target rk3568_inspection_terminal -j2 passed.
+  - validation_log: scripts/wsl/validate_six_stream_inference.sh passed all INF-001 related checks; one pre-existing record_upload.enable policy check still fails.
+
+rollback:
+  - Reverse this task diff or restore the previous commit/worktree snapshot.
+
+notes:
+  - AGENTS.md references docs/six_stream_inference, but that directory is absent in this workspace.
+  - This task is local code cleanup only and does not claim RK3568 board evidence.
+  - Verification did not deploy to RK3568 and did not run board stability tests.

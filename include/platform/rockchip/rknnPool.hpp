@@ -9,25 +9,22 @@
 #ifndef _rknnPool_H
 #define _rknnPool_H
 
-#include <vector>
-#include <iostream>
-#include <cstring>
-#include <cmath>
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <mutex>
-#include "rga.h"
-#include "im2d.h"
-#include "RgaUtils.h"
+#include <string>
+#include <vector>
+
 #include "rknn_api.h"
 #include "inference/postprocess/postprocess.h"
 #include "platform/rockchip/rga_preprocessor.h"
 #include "platform/rockchip/rknn_bound_input_plan.hpp"
 #include "platform/rockchip/rknn_preallocated_outputs.hpp"
-#include "opencv2/core/core.hpp"
-#include "opencv2/imgproc.hpp"
-
-using cv::Mat;
-using std::vector;
 
 /**
  * @brief 从文件中加载数据
@@ -71,15 +68,9 @@ private:
     std::string label_path_;        // 标签文件路径（每个模型独立）
     float confidence_threshold_ = 0.40F;
     float nms_threshold_ = 0.50F;
-    pipeline::RgaPreprocessor rga_preproc_;  // RGA 硬件加速预处理器
     pipeline::RgaPreprocessor rga_fd_preproc_;  // DMA-FD 直通预处理器(NV12->RGB)
     bool fd_hw_path_ready_ = false;  // FD硬件直通链路是否就绪（严格硬件模式）
-    bool rga_preproc_skip_ = false; // 本次推理跳过RGA（使用共享预处理）
     rknn_core_mask core_mask_ = RKNN_NPU_CORE_AUTO; // 当前 NPU 核心掩码
-    cv::Mat rga_output_buf_;  // 预分配的RGA输出缓冲区，避免每帧堆分配
-    cv::Mat letterbox_resized_buf_;
-    int mat_preproc_width_ = 0;
-    int mat_preproc_height_ = 0;
     rknn_tensor_mem* input_mem_ = nullptr;      // RKNN 分配、RGA/NPU 共享的输入 DMA-BUF
     rknn_tensor_attr bound_input_attr_{};       // rknn_set_io_mem 实际绑定的外部输入属性
     rknn_tensor_attr native_input_attr_{};      // NPU 原生输入属性（用于诊断/约束检查）
@@ -99,23 +90,14 @@ private:
     int fd_last_offset_x_ = 0;
     int fd_last_offset_y_ = 0;
 
-    bool preprocessMatLetterbox(const cv::Mat& source,
-                                float& scale_w, float& scale_h,
-                                float& pad_x, float& pad_y);
     bool initializeBoundInput();
-    bool copyMatToBoundInput(const cv::Mat& source);
     bool validateOutputLayout() const;
 
 public:
-    Mat ori_img;                     // 原始图像
-    
-    /**
-     * @brief 推理函数
-     * @param detect_result_group 检测结果组
-     * @return 推理结果
-     */
-    int interf(detect_result_group_t &detect_result_group, bool draw_result = true,
-               std::mutex* npu_mutex = nullptr);
+    // 启动期 warm-up：使用 initializeBoundInput() 写入的固定 114 输入，验证
+    // rknn_run + 预分配输出 get/release 契约，不走旧 Mat/rknn_inputs_set 路径。
+    int warmUp(std::mutex* npu_mutex = nullptr);
+
     // 两阶段 FD 推理：先完成所有模型的 RGA 读取，再释放源帧，最后串行运行 NPU。
     int prepareFromFd(int src_fd, int src_width, int src_height,
                       int src_stride, int src_height_stride,
@@ -125,22 +107,6 @@ public:
                       pipeline::RgaColorSpace color_space = pipeline::RgaColorSpace::Bt709Limited);
     int inferPrepared(detect_result_group_t &detect_result_group,
                       std::mutex* npu_mutex = nullptr);
-
-    /**
-     * @brief 设置共享预处理缓冲区（同源多模型跳过重复RGA）
-     * @param buf 已经过RGA预处理的RGB 640x640图像
-     */
-    bool setSharedPreproc(const cv::Mat& buf) {
-        rga_preproc_skip_ = false;
-        if (buf.empty() || buf.type() != CV_8UC3 ||
-            buf.cols != width || buf.rows != height) {
-            return false;
-        }
-        buf.copyTo(rga_output_buf_);
-        rga_preproc_skip_ = true;
-        return true;
-    }
-    const cv::Mat& getPreprocessedBuf() const { return rga_output_buf_; }
 
     /**
      * @brief 动态切换 NPU 核心掩码
@@ -409,16 +375,8 @@ rknn_lite::rknn_lite(char *model_name, int n, int class_num, int id,
     fprintf(stderr,
             "[rknn_lite] model id=%d: postprocess workspace candidates=%zu\n",
             id, postprocess_workspace_.candidate_capacity);
-    // 9：初始化 RGA 硬件加速预处理器（BGR→RGB + resize）
+    // 9：初始化 FD 直通 RGA 预处理器（DMA-BUF NV12/NV16 -> bound RGB input）
     {
-        pipeline::RgaPreprocessConfig rga_cfg;
-        rga_cfg.use_rga = true;   // 逐步恢复RGA：仅Mat预处理
-        rga_cfg.target_width = width;
-        rga_cfg.target_height = height;
-        rga_cfg.src_format = pipeline::RgaPixelFormat::BGR888;
-        rga_cfg.dst_format = pipeline::RgaPixelFormat::RGB888;
-        rga_preproc_.initialize(rga_cfg);
-
         pipeline::RgaPreprocessConfig rga_fd_cfg;
         rga_fd_cfg.use_rga = true;
         rga_fd_cfg.strict_hardware = true;
@@ -435,9 +393,6 @@ rknn_lite::rknn_lite(char *model_name, int n, int class_num, int id,
             fprintf(stderr, "[rknn_lite] model id=%d: FD hardware path is not ready.\n", id);
         }
     }
-
-    // 预分配RGA输出缓冲区（模型输入尺寸），避免每帧堆分配
-    rga_output_buf_.create(height, width, CV_8UC3);
 
     // 每个模型必须绑定唯一固定输入 DMA-BUF。失败时模型保持 invalid，
     // 上层启动事务会回滚，禁止稳态退回 rknn_inputs_set 的动态兼容路径。
@@ -556,31 +511,6 @@ bool rknn_lite::initializeBoundInput()
     return true;
 }
 
-bool rknn_lite::copyMatToBoundInput(const cv::Mat& source)
-{
-    if (!zero_copy_input_ready_ || !input_mem_ || !input_mem_->virt_addr ||
-        source.empty() || source.type() != CV_8UC3 ||
-        source.cols != width || source.rows != height)
-    {
-        return false;
-    }
-    const size_t row_bytes = static_cast<size_t>(width) * channel;
-    const size_t target_row_bytes = static_cast<size_t>(input_wstride_) * channel;
-    auto* destination = static_cast<uint8_t*>(input_mem_->virt_addr);
-    for (int row = 0; row < height; ++row)
-    {
-        memcpy(destination + static_cast<size_t>(row) * target_row_bytes,
-               source.ptr(row), row_bytes);
-        if (target_row_bytes > row_bytes)
-        {
-            memset(destination + static_cast<size_t>(row) * target_row_bytes + row_bytes,
-                   114, target_row_bytes - row_bytes);
-        }
-    }
-    fd_padding_valid_ = false; // Mat 内容区域可能与下一帧 FD 的 ROI 不同
-    return rknn_mem_sync(rkModel, input_mem_, RKNN_MEMORY_SYNC_TO_DEVICE) >= 0;
-}
-
 /**
  * @brief 动态切换 NPU 核心掩码
  */
@@ -632,40 +562,40 @@ rknn_lite::~rknn_lite()
     }
 }
 
-bool rknn_lite::preprocessMatLetterbox(const cv::Mat& source,
-                                       float& scale_w, float& scale_h,
-                                       float& pad_x, float& pad_y)
+int rknn_lite::warmUp(std::mutex* npu_mutex)
 {
-    if (source.empty()) return false;
-    const float scale = std::min(static_cast<float>(width) / source.cols,
-                                 static_cast<float>(height) / source.rows);
-    const int resized_w = std::min(width, std::max(2,
-        static_cast<int>(std::round(source.cols * scale)) & ~1));
-    const int resized_h = std::min(height, std::max(2,
-        static_cast<int>(std::round(source.rows * scale)) & ~1));
-    if (mat_preproc_width_ != resized_w || mat_preproc_height_ != resized_h) {
-        pipeline::RgaPreprocessConfig cfg;
-        cfg.use_rga = true;
-        cfg.target_width = resized_w;
-        cfg.target_height = resized_h;
-        cfg.src_format = pipeline::RgaPixelFormat::BGR888;
-        cfg.dst_format = pipeline::RgaPixelFormat::RGB888;
-        rga_preproc_.initialize(cfg);
-        mat_preproc_width_ = resized_w;
-        mat_preproc_height_ = resized_h;
+    if (!isValid()) return -1;
+
+    rknn_output* outputs = output_buffers_.prepare();
+    if (!outputs) return -1;
+
+    int warmup_ret = 0;
+    {
+        std::unique_lock<std::mutex> npu_lock;
+        if (npu_mutex) npu_lock = std::unique_lock<std::mutex>(*npu_mutex);
+        warmup_ret = rknn_run(rkModel, nullptr);
+        if (warmup_ret < 0) return -1;
+        warmup_ret = rknn_outputs_get(rkModel, io_num.n_output, outputs, nullptr);
+        if (warmup_ret < 0) return -1;
     }
-    if (!rga_preproc_.process(source, letterbox_resized_buf_)) return false;
-    rga_output_buf_.create(height, width, CV_8UC3);
-    rga_output_buf_.setTo(cv::Scalar(114, 114, 114));
-    const int left = (width - resized_w) / 2;
-    const int top = (height - resized_h) / 2;
-    letterbox_resized_buf_.copyTo(
-        rga_output_buf_(cv::Rect(left, top, resized_w, resized_h)));
-    scale_w = static_cast<float>(resized_w) / source.cols;
-    scale_h = static_cast<float>(resized_h) / source.rows;
-    pad_x = static_cast<float>(left);
-    pad_y = static_cast<float>(top);
-    return true;
+
+    if (!output_buffers_.validateReturned())
+    {
+        fprintf(stderr,
+                "[rknn_lite] model id=%d: warm-up changed preallocated output contract\n",
+                id);
+        warmup_ret = -1;
+    }
+
+    {
+        std::unique_lock<std::mutex> npu_lock;
+        if (npu_mutex) npu_lock = std::unique_lock<std::mutex>(*npu_mutex);
+        if (rknn_outputs_release(rkModel, io_num.n_output, outputs) < 0)
+        {
+            return -1;
+        }
+    }
+    return warmup_ret;
 }
 
 /**
@@ -675,7 +605,6 @@ bool rknn_lite::preprocessMatLetterbox(const cv::Mat& source,
  * @param src_width 原始图像宽度
  * @param src_height 原始图像高度
  * @param src_stride 原始图像的内存对齐跨度 (Stride)
- * @param draw_result 是否绘制结果（FD路径通常设为false，在外部按需绘制）
  * @return 0 表示成功，-1 表示失败
  */
 int rknn_lite::prepareFromFd(int src_fd, int src_width, int src_height,
@@ -799,142 +728,6 @@ int rknn_lite::inferPrepared(detect_result_group_t &detect_result_group,
             return -1;
         }
     }
-    return postprocess_ret;
-}
-
-/**
- * @brief 通过 OpenCV Mat 对象进行推理（传统 CPU/内存路径）
- * @param detect_result_group 存储检测结果的结构体
- * @param draw_result 是否在原始图像上绘制检测框（默认 true）
- * @return 0 表示成功，-1 表示失败
- *
- * 注意：此方法用于 Mat 输入场景（离线图像、非FD红外链路等），
- *       硬件直通 DMA-BUF FD 主链路使用 prepareFromFd()+inferPrepared()。
- */
-int rknn_lite::interf(detect_result_group_t &detect_result_group, bool draw_result,
-                      std::mutex* npu_mutex)
-{
-    // 1. 基础有效性检查：确保模型已加载且输入图像不为空
-    if (rkModel == 0 || input_attrs == nullptr || output_attrs == nullptr || ori_img.empty())
-    {
-        return -1;
-    }
-
-    cv::Mat source = ori_img; // 局部 header 保持本次调用期间的数据生命周期
-    ori_img.release();        // 不让模型成员跨帧长期持有大分辨率 BGR 缓冲
-
-    // 获取输入图像的原始属性
-    int img_width = source.cols;  // 原始图像宽度
-    int img_height = source.rows; // 原始图像高度
-    
-    float scale_w = 1.0F, scale_h = 1.0F, pad_x = 0.0F, pad_y = 0.0F;
-    // 2. 预处理：优先使用共享letterbox缓冲区，否则走RGA。
-    if (!rga_preproc_skip_) {
-        if (!preprocessMatLetterbox(
-                source, scale_w, scale_h, pad_x, pad_y)) {
-            return -1;
-        }
-    } else {
-        rga_preproc_skip_ = false;
-        const float scale = std::min(static_cast<float>(width) / img_width,
-                                     static_cast<float>(height) / img_height);
-        const int resized_w = std::min(width, std::max(2,
-            static_cast<int>(std::round(img_width * scale)) & ~1));
-        const int resized_h = std::min(height, std::max(2,
-            static_cast<int>(std::round(img_height * scale)) & ~1));
-        scale_w = static_cast<float>(resized_w) / img_width;
-        scale_h = static_cast<float>(resized_h) / img_height;
-        pad_x = static_cast<float>((width - resized_w) / 2);
-        pad_y = static_cast<float>((height - resized_h) / 2);
-    }
-
-    if (rga_output_buf_.empty())
-    {
-        return -1;
-    }
-
-    // set_io_mem 一旦绑定后，两条输入路径必须写入同一块内存。Mat 路径按
-    // RKNN 的真实 stride 逐行写入并显式同步 CPU cache。
-    if (!copyMatToBoundInput(rga_output_buf_))
-    {
-        return -1;
-    }
-
-    std::unique_lock<std::mutex> npu_lock;
-    if (npu_mutex) npu_lock = std::unique_lock<std::mutex>(*npu_mutex);
-
-    // 4. 执行推理：输出 descriptor/storage 已在模型初始化时建立。
-    rknn_output* outputs = output_buffers_.prepare();
-    if (!outputs) return -1;
-    
-    ret = rknn_run(rkModel, NULL);
-    if (ret < 0)
-    {
-        return -1;
-    }
-    
-    // 5. 获取输出：从 NPU 寄存器/缓冲区读取推理后的原始张量
-    ret = rknn_outputs_get(rkModel, io_num.n_output, outputs, NULL);
-    if (ret < 0)
-    {
-        return -1;
-    }
-    if (npu_lock.owns_lock()) npu_lock.unlock();
-
-    // 6. 后处理参数设置
-    const float nms_threshold = nms_threshold_;
-    const float box_conf_threshold = confidence_threshold_;
-
-    // 计算坐标映射因子：用于将模型输出的归一化坐标还原到原始图像尺度
-    // 7. 量化参数转换：获取模型训练时保留的 Scale 和 ZeroPoint 用于反量化
-    // 8. 结果解析：执行后处理算法，将原始张量转换为具体的检测框坐标和类别
-    if (!output_buffers_.validateReturned())
-    {
-        fprintf(stderr,
-                "[rknn_lite] model id=%d: runtime changed preallocated output contract\n",
-                id);
-        ret = -1;
-    }
-    else try {
-        if (io_num.n_output >= 6 && io_num.n_output % 3 == 0) {
-            ret = post_process_yolov8(output_buffers_.pointerView(),
-                output_attrs, io_num.n_output,
-                height, width, box_conf_threshold, nms_threshold, scale_w, scale_h, pad_x, pad_y,
-                &detect_result_group, class_num, postprocess_workspace_);
-        } else ret = -1;
-    } catch (const std::exception& error) {
-        fprintf(stderr, "[rknn_lite] postprocess exception: %s\n", error.what());
-        ret = -1;
-    } catch (...) {
-        fprintf(stderr, "[rknn_lite] postprocess unknown exception\n");
-        ret = -1;
-    }
-
-    const int postprocess_ret = ret;
-    {
-        std::unique_lock<std::mutex> release_lock;
-        if (npu_mutex) release_lock = std::unique_lock<std::mutex>(*npu_mutex);
-        if (rknn_outputs_release(rkModel, io_num.n_output, outputs) < 0) return -1;
-    }
-
-    // 9. 可选的可视化：释放 RKNN 输出后再绘制，缩短 runtime 资源占用时间。
-    if (draw_result)
-    {
-        char text[256];
-        for (int i = 0; i < detect_result_group.count; i++)
-        {
-            detect_result_t *det_result = &(detect_result_group.results[i]);
-            sprintf(text, "%s %.1f%%", det_result->name, det_result->prop * 100);
-            
-            int x1 = det_result->box.left;
-            int y1 = det_result->box.top;
-            
-            // 针对不同模型 ID (如人员、安全帽等) 使用不同颜色的框
-            cv::Scalar color = (id == 0) ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255);
-            rectangle(source, cv::Point(x1, y1), cv::Point(det_result->box.right, det_result->box.bottom), color, 3);
-        }
-    }
-
     return postprocess_ret;
 }
 /**

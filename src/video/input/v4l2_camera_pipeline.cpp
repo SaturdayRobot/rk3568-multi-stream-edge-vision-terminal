@@ -538,8 +538,8 @@ void V4l2CameraPipeline::processingLoop() {
         // 本线程把采集主链分成两条数据流：
         //
         //   推理支链（按 inference_interval_ms 抽帧）：
-        //   buffers_ 中的 NV12/NV21 -> RGA/CPU -> 固定 BGR 三槽邮箱
-        //       -> inferenceLoop() -> InferenceService::infer()
+        //   buffers_ 中的 NV12 DMA fd -> InferenceJob(Person/PPE)
+        //       -> InferenceScheduler -> NpuInferenceWorker -> InferenceService::executeJob()
         //
         //   预览/合成主链（每帧）：
         //   buffers_ 中的 NV12/NV21 DMA fd -> FrameHub::DmaFrame -> frame_callback_

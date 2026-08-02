@@ -7,26 +7,21 @@
  * 主要职责：
  * 1. 管理多个 RKNN 模型（最多 kMaxInferenceModels 个）的生命周期
  * 2. 通过 executeJob() 执行单模型推理（实际调用路径）
- * 3. executeInferenceCore() 作为备用路径，支持 cv::Mat 和 FD 两种输入
- * 4. 支持同类过滤（policy_class_filter）：按配置策略过滤检测结果的类别
- * 5. 支持共享预处理缓冲区：同帧首个模型的 RGA 预处理结果后续模型可复用
- * 6. 提供推理性能统计：次数、平均耗时、最大耗时、最近耗时
- * 7. 支持 NPU 热管理（thermal_mgr_）：过热时自动跳帧
+ * 3. 支持同类过滤（policy_class_filter）：按配置策略过滤检测结果的类别
+ * 4. 提供推理性能统计：次数、平均耗时、最大耗时、最近耗时
+ * 5. 支持 NPU 热管理（thermal_mgr_）：过热时自动跳帧
  *
  * 模型路由机制（policy_model_masks）：
  * - 六路使用稳定 StreamId；配置仍分 ExternalRtsp / Imx415 两类策略
  * - 掩码的每一位对应一个模型槽位（bit 0 → models_[0]）
- * - policy_models_per_frame 控制每帧执行该策略中的几个模型（仅 executeInferenceCore 使用）
- * - 每个 StreamId 使用独立 Round-Robin 状态（仅 executeInferenceCore 使用）
  *
  * 零拷贝推理路径（executeJob）：
  * - 从 MPP 硬件解码器获取 DMA-BUF FD
  * - RGA 从解码 FD 读取 NV12，直接写入 RKNN 绑定的 RGB DMA-BUF
- * - NPU 从绑定输入 DMA-BUF 读取，不经过中间 cv::Mat/rknn_inputs_set
+ * - NPU 从绑定输入 DMA-BUF 读取，不经过 rknn_inputs_set
  * - RGA 预处理由 RKNN 模型内部完成
  *
  * @note executeJob() 是实际使用的调用路径，直接执行指定模型，不经过轮转调度。
- *       executeInferenceCore() 保留作为备用路径，支持多模型轮转和 cv::Mat 输入。
  */
 #include "inference/runtime/inference_service.h"
 
@@ -44,27 +39,6 @@
 namespace pipeline {
 
 namespace {
-
-// invalidStreamResult: 返回"无效流 ID"的跳过结果
-// 用于流 ID 无效时快速返回，无需访问任何模型资源
-InferenceResult invalidStreamResult() {
-    InferenceResult result;
-    result.skipped = true;
-    result.skip_reason = "invalid_stream_id";
-    return result;
-}
-
-// taskClassForModelSlot: 将模型槽位索引映射为任务分类
-// Coco(0) -> Person, Ppe(1) -> Ppe, 其他 -> Specific
-InferenceTaskClass taskClassForModelSlot(std::size_t index) {
-    if (index == static_cast<std::size_t>(InferenceModelId::Coco)) {
-        return InferenceTaskClass::Person;
-    }
-    if (index == static_cast<std::size_t>(InferenceModelId::Ppe)) {
-        return InferenceTaskClass::Ppe;
-    }
-    return InferenceTaskClass::Specific;
-}
 
 // copyTensorDescriptor: 深拷贝 RKNN tensor 属性描述符
 // 将 rknn_tensor_attr 结构转换为内部 TensorDescriptor 格式
@@ -283,11 +257,8 @@ bool InferenceService::initialize(const InferenceServiceConfig& config) {
                         raw_inputs, raw_outputs)) {
                     load_error = "RKNN tensor attributes are unavailable";
                 } else {
-                    // 执行一次哑推理（warm-up），确保 RKNN NPU 上下文真正可用
-                    cv::Mat dummy_frame = cv::Mat::zeros(640, 640, CV_8UC3);
-                    models_[i]->ori_img = dummy_frame;
-                    detect_result_group_t dummy_results{};
-                    if (models_[i]->interf(dummy_results, false, &npu_mutex_) != 0) {
+                    // 执行一次 warm-up，确保绑定输入、预分配输出和 RKNN context 可用。
+                    if (models_[i]->warmUp(&npu_mutex_) != 0) {
                         load_error = "RKNN NPU context warm-up failed";
                     } else {
                         // 深拷贝 tensor 属性到注册表
@@ -360,8 +331,7 @@ bool InferenceService::initialize(const InferenceServiceConfig& config) {
         std::cout << "[InferenceService] route policy=" << policy
                   << " mask=0x" << std::hex << static_cast<int>(
                          config_.policy_model_masks[policy])
-                  << std::dec << " models_per_frame="
-                  << config_.policy_models_per_frame[policy] << '\n';
+                  << std::dec << '\n';
     }
 
     initialized_.store(true, std::memory_order_release);  // 标记初始化完成
@@ -503,233 +473,8 @@ void InferenceService::shutdown() {
 }
 
 // ============================================================================
-// infer: 执行推理（cv::Mat 输入路径，备用）
-// @param frame     输入 BGR888 图像
-// @param stream_id 稳定六路身份
-// @return          推理结果（包含带流、任务和模型代际身份的结果集合）
-//
-// @deprecated 推荐使用 executeJob()，此函数保留作为备用路径
-// ============================================================================
-InferenceResult InferenceService::infer(const cv::Mat& frame, StreamId stream_id) {
-    if (!isValidStreamId(stream_id)) return invalidStreamResult();  // 流 ID 无效
-    if (frame.empty()) {
-        // 空帧处理：返回跳过状态
-        InferenceResult result;
-        result.skipped = true;
-        result.skip_reason = "empty_frame";
-        return result;
-    }
-    return executeInferenceCore(&frame, nullptr, stream_id); // 委托给核心实现
-}
-
-// ============================================================================
-// inferFromFd: 执行推理（DMA-BUF FD 输入路径，零拷贝，备用）
-// @param desc 帧描述符（包含 DMA-BUF FD、尺寸、stride 等）
-// @return     推理结果
-//
-// @deprecated 推荐使用 executeJob()，此函数保留作为备用路径
-// ============================================================================
-InferenceResult InferenceService::inferFromFd(InferenceFrameDesc desc) {
-    if (!isValidStreamId(desc.stream_id)) return invalidStreamResult();  // 流 ID 无效
-    if (!desc.valid()) {
-        // 无效描述符：返回跳过状态
-        InferenceResult result;
-        result.skipped = true;
-        result.skip_reason = "invalid_frame_desc";
-        return result;
-    }
-    return executeInferenceCore(nullptr, &desc, desc.stream_id); // 委托给核心实现
-}
-
-// ============================================================================
-// executeInferenceCore: 推理核心实现（统一处理 cv::Mat 和 FD 两种输入路径）
-// @param frame     cv::Mat 帧指针（cv::Mat 路径使用，FD 路径为 nullptr）
-// @param desc      帧描述符指针（FD 路径使用，cv::Mat 路径为 nullptr）
-// @param stream_id 稳定六路身份
-// @return          推理结果
-//
-// 完整推理流程：
-// 1. 前置检查：服务就绪、热管理
-// 2. 路由计算：根据 policy_model_masks 确定需要运行的模型列表
-// 3. Round-Robin 选择：从活跃模型中轮转选取 run_count 个
-// 4. 逐个模型推理（加锁保护每个模型的 RKNN 上下文）
-// 5. 共享预处理缓冲区：同帧首模型的预处理结果后续模型可复用
-// 6. 类别过滤：按 policy 的 policy_class_filter 过滤结果
-// 7. 性能统计：记录耗时、次数、最大值等
-//
-// 注意：此函数目前未被实际调用（实际使用 executeJob），保留作为备用路径。
-// ============================================================================
-InferenceResult InferenceService::executeInferenceCore(const cv::Mat* frame,
-                                            InferenceFrameDesc* desc,
-                                            StreamId stream_id) {
-    InferenceResult result;
-
-    // 流 ID 检查：必须在访问策略数组、轮转状态、RGA/RKNN 之前完成
-    const auto runtime_source = streamIndex(stream_id);     // 运行时身份（用于轮转计数）
-    const auto policy_source = inferencePolicyIndex(stream_id);  // 策略索引（用于路由掩码）
-    if (!runtime_source || !policy_source) return invalidStreamResult();
-
-    std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);  // 共享锁，允许并发读
-
-    // ---- 1. 前置检查 ----
-    if (!initialized_.load(std::memory_order_acquire)) {
-        result.skipped = true;
-        result.skip_reason = "service_not_ready"; // 服务未就绪
-        return result;
-    }
-
-    // 热管理：NPU 过热时跳过推理
-    if (thermal_mgr_ && thermal_mgr_->shouldSkipInference()) {
-        result.skipped = true;
-        result.skip_reason = "thermal_throttle"; // 热节流
-        return result;
-    }
-
-    // ---- 2. 路由计算 ----
-    // 六路运行时身份映射到两类配置策略
-    const size_t policy = *policy_source;  // 策略索引
-    const uint8_t route_mask = config_.policy_model_masks[policy];  // 该策略启用的模型掩码
-
-    // 收集活跃模型：检查每个模型槽位是否被路由掩码启用
-    std::array<size_t, kMaxInferenceModels> active{};
-    size_t active_count = 0;
-    for (size_t i = 0; i < models_.size(); ++i) {
-        // 检查：模型存在 + 掩码启用 + (FD路径要求支持FD输入)
-        if (models_[i] && (route_mask & (1u << i)) &&
-            (!desc || models_[i]->supportsFdInput())) {
-            active[active_count++] = i;  // 记录活跃模型槽位
-        }
-    }
-    if (active_count == 0) {
-        result.skipped = true;
-        result.skip_reason = desc ? "no_fd_model_for_source" : "no_model_for_source";
-        return result;  // 无可用模型
-    }
-
-    // ---- 3. Round-Robin 轮转选择 ----
-    // 每帧运行 run_count 个模型（由配置决定，不超过活跃模型总数）
-    const size_t run_count = std::min(active_count, static_cast<size_t>(
-        std::max(1, config_.policy_models_per_frame[policy])));
-    // 原子递增轮转计数（每路独立计数），计算本轮起始索引
-    const size_t start =
-        source_round_robin_[*runtime_source].fetch_add(run_count) % active_count;
-
-    // 根据起始索引选择本轮要运行的模型
-    std::array<size_t, kMaxInferenceModels> selected{};
-    for (size_t offset = 0; offset < run_count; ++offset) {
-        selected[offset] = active[(start + offset) % active_count];
-    }
-
-    // finish_model: 模型推理完成后的处理回调
-    auto finish_model = [&](size_t index, bool ok, int64_t elapsed,
-                            detect_result_group_t& detections) {
-        // 更新性能统计：使用统一的 InferenceStats
-        model_stats_[index].total_inferences.inc();  // 总推理次数 +1
-        model_stats_[index].latency.record(elapsed);  // 记录延迟
-
-        if (ok) {
-            model_stats_[index].success_rate.record_success();  // 成功计数 +1
-        } else {
-            model_stats_[index].success_rate.record_failure();  // 失败计数 +1
-            return;  // 推理失败，不处理结果
-        }
-
-        // 按策略配置的 class_filter 过滤检测结果
-        applyPolicyClassFilter(
-            index,
-            config_.models[index].policy_class_filter[policy],
-            detections);
-
-        // 将结果追加到结果集合
-        const auto append_status = result.results.append(
-            stream_id,
-            taskClassForModelSlot(index),
-            static_cast<std::uint16_t>(index),
-            model_handles_[index],
-            model_handles_[index].generation(),
-            detections);
-        if (append_status == ResultCollectionAppendStatus::Added) {
-            result.success = true; // 至少一个带完整身份的模型结果
-        }
-    };
-
-    // ---- 4. FD 路径：批量准备 + 批量推理 ----
-    if (desc) {
-        // 按稳定顺序获取所有模型的锁，防止死锁
-        std::array<size_t, kMaxInferenceModels> lock_order = selected;
-        std::sort(lock_order.begin(), lock_order.begin() + run_count);
-        std::array<std::unique_lock<std::mutex>, kMaxInferenceModels> model_locks;
-        for (size_t slot = 0; slot < run_count; ++slot) {
-            model_locks[slot] = std::unique_lock<std::mutex>(
-                model_mutex_[lock_order[slot]]);
-        }
-
-        // 批量准备：所有模型同时准备输入（RGA 转换）
-        std::array<bool, kMaxInferenceModels> prepared{};
-        std::array<int64_t, kMaxInferenceModels> elapsed_us{};
-        for (size_t slot = 0; slot < run_count; ++slot) {
-            const size_t index = selected[slot];
-            const auto started = std::chrono::steady_clock::now();
-            prepared[index] = models_[index]->prepareFromFd(
-                desc->dma_fd, desc->width, desc->height,
-                desc->width_stride, desc->height_stride, desc->buffer_size,
-                desc->pixel_format, desc->rotation, desc->color_space) == 0;
-            elapsed_us[index] += std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - started).count();
-        }
-
-        // RGA 同步完成后，解码器可以回收 DMA-BUF（不再被任何模型访问）
-        desc->frame_hold.reset();
-
-        // 批量推理：执行已准备好的模型的 RKNN 推理
-        for (size_t slot = 0; slot < run_count; ++slot) {
-            const size_t index = selected[slot];
-            bool ok = false;
-            detect_result_group_t detections{};
-            if (prepared[index]) {
-                const auto started = std::chrono::steady_clock::now();
-                ok = models_[index]->inferPrepared(
-                    detections, &npu_mutex_) == 0;
-                elapsed_us[index] += std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - started).count();
-            }
-            finish_model(index, ok, elapsed_us[index], detections);
-            // 解锁：找到对应的锁索引并释放
-            const auto lock_end = lock_order.begin() + run_count;
-            const auto lock_it = std::lower_bound(lock_order.begin(), lock_end, index);
-            if (lock_it != lock_end && *lock_it == index) {
-                model_locks[static_cast<size_t>(lock_it - lock_order.begin())].unlock();
-            }
-        }
-        return result;
-    }
-
-    // ---- 5. cv::Mat 路径：共享预处理 + 逐个推理 ----
-    cv::Mat shared_preproc;  // 共享预处理缓冲区
-    for (size_t slot = 0; slot < run_count; ++slot) {
-        const size_t index = selected[slot];
-        std::lock_guard<std::mutex> model_lock(model_mutex_[index]);
-        const auto started = std::chrono::steady_clock::now();
-        // 复用前一个模型的预处理结果（如果有）
-        if (!shared_preproc.empty()) models_[index]->setSharedPreproc(shared_preproc);
-        models_[index]->ori_img = *frame;
-        detect_result_group_t detections{};
-        const bool ok = models_[index]->interf(
-            detections, false, &npu_mutex_) == 0;
-        // 第一个成功的模型保存预处理结果供后续使用
-        if (shared_preproc.empty() && ok) {
-            shared_preproc = models_[index]->getPreprocessedBuf();
-        }
-        const int64_t elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - started).count();
-        finish_model(index, ok, elapsed, detections);
-    }
-    return result;
-}
-
-// ============================================================================
 // modelEntry: 固定启动槽位到动态 Registry entry 的只读适配。
-// Registry 不参与 executeInferenceCore 逐帧热路径。
+// Registry 不参与 executeJob 逐帧热路径。
 // ============================================================================
 ModelRegistry::EntryPtr InferenceService::modelEntry(
     InferenceModelId model_id) const {

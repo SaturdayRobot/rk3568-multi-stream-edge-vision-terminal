@@ -9,6 +9,14 @@
 
 namespace utils {
 
+/**
+ * Multiplies two unsigned sizes for tensor planning.
+ *
+ * The input planner treats every descriptor mismatch as a hard failure. A
+ * wrapped byte count would make rknn_create_mem() allocate too little memory
+ * and let the RGA/RKNN path write past the bound input buffer, so overflow and
+ * zero-sized products both fail closed.
+ */
 inline bool checkedMultiplyU64(
         std::uint64_t left,
         std::uint64_t right,
@@ -22,6 +30,15 @@ inline bool checkedMultiplyU64(
     return true;
 }
 
+/**
+ * Fixed memory layout selected for the model input tensor bound by
+ * rknn_set_io_mem().
+ *
+ * logical_bytes is the compact H*W*C tensor size used by the model contract.
+ * required_bytes is the minimum bytes the frame writer may touch after RKNN
+ * stride alignment is applied. allocation_bytes is the actual RKNN memory size
+ * to allocate and bind; it must cover both logical and strided requirements.
+ */
 struct RknnBoundInputPlan {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -38,6 +55,11 @@ struct RknnBoundInputPlan {
  *
  * 查询得到的 size 与 size_with_stride 都只作为容量事实使用；模型尺寸和
  * w_stride/h_stride 决定调用方实际会写入的最小字节数。任何不一致均 fail-closed。
+ *
+ * The caller still owns semantic checks such as tensor type/format. This helper
+ * only reconciles the RKNN descriptor with the application image geometry and
+ * returns a stable allocation plan for model initialization. The per-frame path
+ * then reuses that bound memory instead of allocating or resizing it.
  */
 inline bool makeRknnBoundInputPlan(
         const rknn_tensor_attr& attribute,

@@ -382,8 +382,6 @@ enabled = true
 [visible_inference]
 external_models = coco,ppe
 imx415_models = coco,ppe
-external_models_per_frame = 1
-imx415_models_per_frame = 1
 inference_interval_ms = 150
 external_reuse_enable = false
 ```

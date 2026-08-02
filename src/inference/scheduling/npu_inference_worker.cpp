@@ -41,6 +41,19 @@
 #include <pthread.h>
 
 namespace pipeline {
+namespace {
+
+bool queuedForExecution(SchedulerSubmitStatus status) {
+    return status == SchedulerSubmitStatus::Added ||
+           status == SchedulerSubmitStatus::Replaced;
+}
+
+std::int64_t steadyTimeNs(std::chrono::steady_clock::time_point time) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        time.time_since_epoch()).count();
+}
+
+}  // namespace
 
 NpuInferenceWorker::~NpuInferenceWorker() {
     stop();  // 析构时确保停止工作线程，释放资源
@@ -137,8 +150,7 @@ SchedulerSubmitStatus NpuInferenceWorker::submit(
     const auto status =
         scheduler_->submit(std::move(job), now_mono_ns);
     // 如果成功提交（新增或替换），唤醒工作线程并更新统计
-    if (status == SchedulerSubmitStatus::Added ||
-        status == SchedulerSubmitStatus::Replaced) {
+    if (queuedForExecution(status)) {
         worker_stats_.submitted.inc();  // 原子递增已提交计数器
         signalWake(false);  // 唤醒工作线程（有新任务）
     }
@@ -182,8 +194,7 @@ NpuInferenceWorkerStats NpuInferenceWorker::statsSnapshot() const {
 
 std::int64_t NpuInferenceWorker::monotonicNowNs() {
     // 使用 steady_clock 获取单调时钟时间（不受系统时间调整影响）
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return steadyTimeNs(std::chrono::steady_clock::now());
 }
 
 std::size_t NpuInferenceWorker::taskStatsIndex(
@@ -286,6 +297,7 @@ void NpuInferenceWorker::execute(InferenceJob job) {
     }
 
     const auto finished = std::chrono::steady_clock::now();  // 记录结束时间
+    const std::int64_t completed_ns = steadyTimeNs(finished);  // 完成时间（单调时钟，纳秒）
     // 计算执行耗时（微秒）
     const std::int64_t elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -298,8 +310,7 @@ void NpuInferenceWorker::execute(InferenceJob job) {
     // 向调度器报告执行时间（用于优化调度策略和超时判断）
     if (scheduler_) {
         scheduler_->recordExecutionTime(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                finished.time_since_epoch()).count(),
+            completed_ns,
             static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed_us)));
     }
 
@@ -310,8 +321,7 @@ void NpuInferenceWorker::execute(InferenceJob job) {
         if (has_task_stats) {
             task_failures_[task_index].fetch_add(1, std::memory_order_relaxed);  // 记录失败次数
             task_last_completed_ns_[task_index].store(  // 记录完成时间（即使失败也算完成）
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    finished.time_since_epoch()).count(),
+                completed_ns,
                 std::memory_order_relaxed);
             task_last_execution_us_[task_index].store(  // 记录执行耗时
                 elapsed_us,
@@ -323,9 +333,6 @@ void NpuInferenceWorker::execute(InferenceJob job) {
     // 执行成功路径
     worker_stats_.success_rate.record_success();  // 记录成功（用于成功率统计）
 
-    const std::int64_t completed_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            finished.time_since_epoch()).count();  // 完成时间（单调时钟，纳秒）
     if (has_task_stats) {
         task_successes_[task_index].fetch_add(1, std::memory_order_relaxed);  // 记录成功次数
         // 使用 compare_exchange_strong 确保只设置一次首次完成时间

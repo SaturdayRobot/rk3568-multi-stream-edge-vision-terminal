@@ -168,6 +168,19 @@ check_ini_eq() {
     fi
 }
 
+check_ini_absent() {
+    local section="$1"
+    local key="$2"
+    local description="$3"
+    local -a values=()
+    mapfile -t values < <(ini_values "${section}" "${key}")
+    if ((${#values[@]} == 0)); then
+        pass "${description}"
+    else
+        fail "${description}: found '${values[*]}'"
+    fi
+}
+
 check_ini_matches() {
     local section="$1"
     local key="$2"
@@ -275,10 +288,10 @@ check_ini_eq "visible_inference" "external_models" "coco,ppe" \
     "external RTSP model set is exactly coco,ppe"
 check_ini_eq "visible_inference" "imx415_models" "coco,ppe" \
     "IMX415 model set is exactly coco,ppe"
-check_ini_eq "visible_inference" "external_models_per_frame" "1" \
-    "external models_per_frame is 1"
-check_ini_eq "visible_inference" "imx415_models_per_frame" "1" \
-    "IMX415 models_per_frame is 1"
+check_ini_absent "visible_inference" "external_models_per_frame" \
+    "legacy external models_per_frame key is absent"
+check_ini_absent "visible_inference" "imx415_models_per_frame" \
+    "legacy IMX415 models_per_frame key is absent"
 check_ini_eq "visible_inference" "external_reuse_enable" "false" \
     "cross-stream inference result reuse is disabled"
 check_ini_eq "visible_inference" "model_fire" "" \
@@ -426,9 +439,9 @@ require_contains "${REPO_ROOT}/include/core/stream_identity.h" \
 require_contains "${REPO_ROOT}/include/inference/runtime/inference_service.h" \
     'std::array<uint8_t, kInferencePolicyCount> policy_model_masks' \
     "inference configuration still has two policy route slots"
-require_contains "${REPO_ROOT}/include/inference/runtime/inference_service.h" \
-    'std::array<std::atomic<uint64_t>, kStreamCount> source_round_robin_' \
-    "inference runtime keeps six independent round-robin counters"
+require_absent "${REPO_ROOT}/include/inference/runtime/inference_service.h" \
+    'source_round_robin_|policy_models_per_frame' \
+    "legacy InferenceService round-robin routing state is removed"
 require_contains "${REPO_ROOT}/src/video/input/visible_rtsp_pipeline.cpp" \
     'desc.stream_id = stream_id_' \
     "external pipelines submit their own stable stream identity"
@@ -466,7 +479,13 @@ require_contains "${REPO_ROOT}/include/platform/rockchip/rknnPool.hpp" \
     "RKNN output storage is allocated during model initialization"
 require_contains "${REPO_ROOT}/include/platform/rockchip/rknnPool.hpp" \
     'output_buffers_\.pointerView\(\)' \
-    "both inference paths reuse the persistent output pointer view"
+    "FD inference path reuses the persistent output pointer view"
+require_contains "${REPO_ROOT}/include/platform/rockchip/rknnPool.hpp" \
+    'int warmUp\(std::mutex\* npu_mutex = nullptr\)' \
+    "RKNN wrapper has a bound-input warm-up entry"
+require_absent "${REPO_ROOT}/include/platform/rockchip/rknnPool.hpp" \
+    'interf\(|ori_img|setSharedPreproc|getPreprocessedBuf|draw_result' \
+    "legacy Mat/shared-preprocess RKNN pool API is removed"
 require_absent "${REPO_ROOT}/include/platform/rockchip/rknnPool.hpp" \
     'rknn_output outputs\[' \
     "RKNN frame path no longer creates an output VLA"
@@ -519,7 +538,7 @@ require_contains "${REPO_ROOT}/include/platform/rockchip/rknnPool.hpp" \
     "fixed RKNN input requires both DMA fd and CPU mapping"
 require_absent "${REPO_ROOT}/include/platform/rockchip/rknnPool.hpp" \
     'rknn_inputs_set\(' \
-    "RKNN Mat path has no dynamic inputs_set fallback"
+    "RKNN wrapper has no dynamic inputs_set fallback"
 require_file "${REPO_ROOT}/include/core/fixed_ring_buffer.hpp" \
     "fixed non-growing ring buffer exists"
 require_file "${REPO_ROOT}/tests/fixed_ring_buffer_test.cpp" \
@@ -599,22 +618,17 @@ require_contains "${REPO_ROOT}/tests/postprocess_workspace_test.cpp" \
     'workspace\.labels\.data\(\) == labels_storage' \
     "postprocess label storage address stability is covered"
 require_contains "${REPO_ROOT}/src/inference/runtime/inference_service.cpp" \
-    'std::array<size_t, kMaxInferenceModels> active' \
-    "inference hot path uses fixed active-model slots"
+    'bool InferenceService::executeJob' \
+    "InferenceService executeJob remains the production inference entry"
 require_contains "${REPO_ROOT}/src/inference/runtime/inference_service.cpp" \
-    'std::array<std::unique_lock<std::mutex>, kMaxInferenceModels> model_locks' \
-    "FD inference hot path uses fixed model-lock slots"
-infer_allocation_slice="${temporary_root}/inference-allocations.cpp"
-awk '
-    /InferenceResult InferenceService::executeInferenceCore/ { in_function = 1 }
-    in_function && /\/\/ modelEntry:/ { exit }
-    in_function { print }
-' "${REPO_ROOT}/src/inference/runtime/inference_service.cpp" > "${infer_allocation_slice}"
-if rg -q 'std::vector|\.push_back\(|\.reserve\(' "${infer_allocation_slice}"; then
-    fail "InferenceService executeInferenceCore still creates growing STL containers"
-else
-    pass "InferenceService executeInferenceCore has no growing STL containers"
-fi
+    'model->prepareFromFd' \
+    "executeJob still prepares DMA-BUF input through RGA"
+require_contains "${REPO_ROOT}/src/inference/runtime/inference_service.cpp" \
+    'model->inferPrepared\(output, &npu_mutex_\)' \
+    "executeJob still executes one prepared RKNN model"
+require_absent "${REPO_ROOT}/src/inference/runtime/inference_service.cpp" \
+    'executeInferenceCore|InferenceService::infer\(|InferenceService::inferFromFd' \
+    "legacy aggregate InferenceService core entry points are removed"
 require_contains "${REPO_ROOT}/include/video/output/encoded_media_service.h" \
     'RgaDmaComposeTaskArray dma_layers' \
     "six-stream DMA composition tasks use fixed slots"
@@ -906,6 +920,9 @@ require_contains "${REPO_ROOT}/tests/result_store_test.cpp" \
 require_contains "${REPO_ROOT}/CMakeLists.txt" \
     'src/inference/results/result_store.cpp' \
     "ResultStore implementation is linked into the application"
+require_absent "${REPO_ROOT}/CMakeLists.txt" \
+    'src/inference/results/inference_result_collection.cpp' \
+    "legacy aggregate inference collection implementation is not linked into the application"
 require_file "${REPO_ROOT}/include/inference/results/inference_result_collection.h" \
     "fixed inference result collection header exists"
 require_file "${REPO_ROOT}/src/inference/results/inference_result_collection.cpp" \
@@ -918,9 +935,9 @@ require_contains "${REPO_ROOT}/include/inference/results/inference_result_collec
 require_contains "${REPO_ROOT}/include/inference/results/inference_result_collection.h" \
     'kMaxCollectedInferenceResults = 8' \
     "result capacity covers Person, PPE and six Specific tasks"
-require_contains "${REPO_ROOT}/include/inference/runtime/inference_service.h" \
-    'InferenceResultCollection results' \
-    "InferenceResult exposes the scalable result collection"
+require_absent "${REPO_ROOT}/include/inference/runtime/inference_service.h" \
+    'struct InferenceResult|InferenceFrameDesc|inferFromFd|executeInferenceCore|InferenceResult infer\(' \
+    "legacy aggregate InferenceService API is removed"
 require_absent "${REPO_ROOT}/include/inference/runtime/inference_service.h" \
     'updated_mask|array<detect_result_group_t, kMaxInferenceModels> detections' \
     "InferenceResult no longer exposes an 8-bit mask or fixed model-slot array"
@@ -985,9 +1002,6 @@ require_contains "${REPO_ROOT}/src/video/input/v4l2_camera_pipeline.cpp" \
     'detection_cache_.update' \
     "IMX415 pipeline uses the shared generation-aware cache"
 require_contains "${REPO_ROOT}/CMakeLists.txt" \
-    'src/inference/results/inference_result_collection.cpp' \
-    "inference result collection is linked into the application"
-require_contains "${REPO_ROOT}/CMakeLists.txt" \
     'src/inference/results/detection_result_cache.cpp' \
     "generation-aware detection cache is linked into the application"
 require_file "${REPO_ROOT}/src/inference/model/model_registry.cpp" \
@@ -1033,14 +1047,14 @@ require_contains "${REPO_ROOT}/CMakeLists.txt" \
 
 infer_impl_slice="${temporary_root}/inference-hot-path.cpp"
 awk '
-    /InferenceResult InferenceService::executeInferenceCore/ { in_function = 1 }
-    in_function && /\/\/ modelEntry:/ { exit }
+    /bool InferenceService::executeJob/ { in_function = 1 }
+    in_function && /\/\/ shutdown:/ { exit }
     in_function { print }
 ' "${REPO_ROOT}/src/inference/runtime/inference_service.cpp" > "${infer_impl_slice}"
 if search_q 'model_registry_|modelEntry|modelRegistrySnapshot' "${infer_impl_slice}"; then
-    fail "ModelRegistry lookup is forbidden in executeInferenceCore hot path"
+    fail "ModelRegistry lookup is forbidden in executeJob hot path"
 else
-    pass "executeInferenceCore hot path does not query ModelRegistry"
+    pass "executeJob hot path does not query ModelRegistry"
 fi
 require_contains "${REPO_ROOT}/systemd/rk_video_ai.service" \
     '^Type=simple$' \

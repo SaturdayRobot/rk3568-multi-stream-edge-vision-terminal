@@ -1,0 +1,55 @@
+task_id: INF-003
+title: Slim rknnPool to scheduler FD inference path
+owner: codex
+reviewer: independent-agent-required
+status: READY_FOR_REVIEW
+
+depends_on:
+  - INF-001
+
+scope:
+  - Remove legacy OpenCV Mat inference API from rknnPool.hpp.
+  - Remove shared-preprocess and drawing helpers that belonged to the old aggregate path.
+  - Add a lightweight warmUp() that exercises the bound input/output RKNN context.
+  - Update InferenceService startup warm-up to call warmUp().
+  - Keep prepareFromFd() and inferPrepared() behavior unchanged.
+
+allowed_files:
+  - include/platform/rockchip/rknnPool.hpp
+  - include/monitoring/pipeline_metrics.h
+  - src/inference/runtime/inference_service.cpp
+  - scripts/wsl/validate_six_stream_inference.sh
+  - docs/task_cards/INF-003-slim-rknn-pool-fd-path.yaml
+
+forbidden:
+  - InferenceScheduler behavior.
+  - NpuInferenceWorker behavior.
+  - RTSP/V4L2 job submission semantics.
+  - Model input size, quantization, output layout, thresholds, FPS, or bitrate.
+
+acceptance:
+  - No source call sites remain for rknn_lite::interf(), ori_img, setSharedPreproc(), or getPreprocessedBuf().
+  - Startup warm-up still validates the RKNN context through preallocated outputs.
+  - Production inference still uses prepareFromFd() followed by inferPrepared().
+  - Cross-build succeeds.
+
+test_commands:
+  - cmake --build build-aarch64-rk3568 --target rk3568_inspection_terminal -j2
+
+board_test:
+  required: false
+  device: ""
+
+evidence:
+  - diff
+  - build_log: cmake --build build-aarch64-rk3568 --target rk3568_inspection_terminal -j2 passed
+  - diff_check: git diff --check passed
+  - validation_log: scripts/wsl/validate_six_stream_inference.sh passed INF-003 checks; overall run remains blocked by pre-existing record_upload.enable=true policy check
+
+rollback:
+  - Reverse this task diff or restore the previous worktree snapshot.
+
+notes:
+  - docs/six_stream_inference is absent in this workspace, so this task is tracked locally.
+  - This task is local code cleanup only and does not claim RK3568 board evidence.
+  - Evidence level: L2 local cross-build, no board deployment or stability run.

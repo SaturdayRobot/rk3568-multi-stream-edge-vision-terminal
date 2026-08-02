@@ -27,6 +27,19 @@
 #include <limits>
 
 namespace pipeline {
+namespace {
+
+bool supportedRotation(std::uint16_t rotation) {
+    return rotation == 0 || rotation == 90 ||
+           rotation == 180 || rotation == 270;
+}
+
+bool multiplyOverflows(std::size_t lhs, std::size_t rhs) {
+    constexpr std::size_t maximum = std::numeric_limits<std::size_t>::max();
+    return rhs != 0 && lhs > maximum / rhs;
+}
+
+}  // namespace
 
 /**
  * @brief 获取任务类型的可读名称
@@ -69,8 +82,7 @@ const char* inferenceTaskClassName(InferenceTaskClass task_class) {
  */
 bool InferenceFrameRef::valid() const {
     // 校验旋转角度：仅支持 0/90/180/270 度
-    const bool valid_rotation =
-        rotation == 0 || rotation == 90 || rotation == 180 || rotation == 270;
+    const bool valid_rotation = supportedRotation(rotation);
 
     // 校验数据源和基本尺寸
     if ((dma_fd < 0 && mapped_data == nullptr) ||  // 必须有至少一种数据源（DMA-FD 或内存映射）
@@ -82,14 +94,12 @@ bool InferenceFrameRef::valid() const {
         return false;
     }
 
-    // 防止整数溢出：获取 size_t 最大值用于溢出检测
-    constexpr std::size_t maximum = std::numeric_limits<std::size_t>::max();
+    // 防止整数溢出：所有乘法必须先检查再计算
+    if (multiplyOverflows(width_stride, height_stride)) return false;
+
     // 计算 Luma 平面总像素数（按 stride 计算以支持非对齐缓冲区）
     const std::size_t luma_pixels =
         static_cast<std::size_t>(width_stride) * height_stride;
-
-    // 检查 luma 计算是否溢出（stride * height 超过 size_t 范围）
-    if (width_stride > maximum / height_stride) return false;
 
     std::size_t required_bytes = 0;  // 根据像素格式计算所需最小缓冲区大小
     switch (pixel_format) {
@@ -103,11 +113,12 @@ bool InferenceFrameRef::valid() const {
             const std::size_t chroma_rows =
                 static_cast<std::size_t>(height_stride) / 2 +
                 (height_stride % 2 == 0 ? 0 : 1);
-            if (width_stride > maximum / chroma_rows) return false;  // 溢出检查
+            if (multiplyOverflows(width_stride, chroma_rows)) return false;
 
             const std::size_t chroma_bytes =
                 static_cast<std::size_t>(width_stride) * chroma_rows;
             // 检查 luma + chroma 是否溢出
+            constexpr std::size_t maximum = std::numeric_limits<std::size_t>::max();
             if (luma_pixels > maximum - chroma_bytes) return false;
             required_bytes = luma_pixels + chroma_bytes;  // Y + UV 总大小
             break;
@@ -115,13 +126,13 @@ bool InferenceFrameRef::valid() const {
         case InferencePixelFormat::Nv16:
             // NV16: YYYYYYYY UVUV (4:2:2)，色度宽度减半但高度不变
             if (width_stride % 2 != 0) return false;  // UV 平面宽度必须是偶数
-            if (luma_pixels > maximum / 2) return false;  // 溢出检查
+            if (multiplyOverflows(luma_pixels, 2)) return false;
             required_bytes = luma_pixels * 2;  // Y + UV 总大小（422 是 420 的 2 倍）
             break;
         case InferencePixelFormat::Bgr888:
         case InferencePixelFormat::Rgb888:
             // RGB888/BGR888: 每个像素 3 字节（24 位）
-            if (luma_pixels > maximum / 3) return false;  // 溢出检查
+            if (multiplyOverflows(luma_pixels, 3)) return false;
             required_bytes = luma_pixels * 3;  // RGB 总大小
             break;
         case InferencePixelFormat::Invalid:

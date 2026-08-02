@@ -1,0 +1,49 @@
+task_id: INF-002
+title: Comment RKNN input/output memory helper headers
+owner: codex
+reviewer: independent-agent-required
+status: READY_FOR_REVIEW
+
+depends_on: []
+
+scope:
+  - Explain the purpose and contracts of rknn_bound_input_plan.hpp.
+  - Explain the purpose and contracts of rknn_preallocated_outputs.hpp.
+  - Keep all runtime behavior unchanged.
+
+allowed_files:
+  - include/platform/rockchip/rknn_bound_input_plan.hpp
+  - include/platform/rockchip/rknn_preallocated_outputs.hpp
+  - docs/task_cards/INF-002-comment-rknn-memory-helpers.yaml
+
+forbidden:
+  - RKNN runtime behavior.
+  - Tensor sizes, stride calculation, limits, or allocation policy.
+  - Scheduler, worker, pipeline, model configuration, or postprocess code.
+
+acceptance:
+  - Header comments clearly describe why the helpers exist.
+  - Comments distinguish logical tensor bytes, stride-required bytes, and allocated bytes.
+  - Comments describe the preallocated output lifecycle around rknn_outputs_get().
+  - Existing tests and build still pass.
+
+test_commands:
+  - cmake --build build-aarch64-rk3568 --target rk3568_inspection_terminal -j2
+
+board_test:
+  required: false
+  device: ""
+
+evidence:
+  - diff: comments added to RKNN input/output memory helper headers.
+  - test_log: rknn_bound_input_plan_test passed.
+  - test_log: rknn_preallocated_outputs_test passed.
+  - build_log: cmake --build build-aarch64-rk3568 --target rk3568_inspection_terminal -j2 passed.
+
+rollback:
+  - Reverse this task diff or restore the previous worktree snapshot.
+
+notes:
+  - docs/six_stream_inference is absent in this workspace, so this task is tracked locally.
+  - This is comment-only documentation; no RK3568 board evidence is claimed.
+  - Verification did not deploy to RK3568 and did not run board stability tests.

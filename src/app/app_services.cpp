@@ -10,7 +10,7 @@
  * 配置加载：
  * - 从 sensors.ini 读取各子系统配置
  * - 支持相对路径解析（相对于配置文件目录）
- * - 模型路由配置（每帧运行哪些模型）
+ * - 模型路由配置（按任务选择模型槽位）
  */
 
 #include "app/app_initializer.h"
@@ -210,12 +210,6 @@ void AppInitializer::initInferenceService(
     svc_cfg.policy_model_masks[1] = parseModelMask(
         cfg.getString(
             "visible_inference", "imx415_models", "coco,ppe"));
-    svc_cfg.policy_models_per_frame[0] = std::max(
-        1, cfg.getInt(
-               "visible_inference", "external_models_per_frame", 1));
-    svc_cfg.policy_models_per_frame[1] = std::max(
-        1, cfg.getInt(
-               "visible_inference", "imx415_models_per_frame", 1));
 
     context.inference_service =
         std::make_shared<pipeline::InferenceService>();

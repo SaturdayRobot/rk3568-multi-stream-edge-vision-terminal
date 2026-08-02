@@ -368,62 +368,75 @@ SchedulerTakeStatus InferenceScheduler::tryTake(
     if (stats_.current_depth == 0) return SchedulerTakeStatus::Empty;
 
     constexpr std::size_t kMaxCandidates = kInferenceSchedulerMaxCapacity;
-    std::array<std::size_t, kMaxCandidates> candidates{};
+    struct ReadyCandidate {
+        std::size_t slot_index = kInferenceSchedulerMaxCapacity;
+        std::size_t flow_index = kMailboxCount;
+    };
+    std::array<ReadyCandidate, kMaxCandidates> candidates{};
     std::size_t candidate_count = 0;
     SchedulePriority best_priority = SchedulePriority::Maintenance;
     bool have_best_priority = false;
 
     // 第一遍：收集最高优先级内的所有就绪任务。不能先用全局 EDF
     // 排除稍晚 deadline 的固定任务，否则 PPE 会在高频 Person 下长期饿死。
-    for (std::size_t index = 0; index < slots_.size(); ++index) {
-        const auto& slot = slots_[index];
-        if (!slot.used || slot.job.release_ns > now_mono_ns) continue;  // 未到释放时间
-        if (now_mono_ns > slot.job.expire_ns) continue;  // 已过期
+    const auto collectReadyCandidates = [&] {
+        for (std::size_t index = 0; index < slots_.size(); ++index) {
+            const auto& slot = slots_[index];
+            if (!slot.used || slot.job.release_ns > now_mono_ns) continue;  // 未到释放时间
+            if (now_mono_ns > slot.job.expire_ns) continue;  // 已过期
 
-        const auto priority = taskPriority(slot.job.task_class);
+            const auto priority = taskPriority(slot.job.task_class);
 
-        if (!have_best_priority || priority < best_priority) {
-            // 更高优先级，清空候选
-            best_priority = priority;
-            candidate_count = 0;
-            have_best_priority = true;
-        } else if (priority > best_priority) {
-            continue;  // 优先级更低，跳过
+            if (!have_best_priority || priority < best_priority) {
+                // 更高优先级，清空候选
+                best_priority = priority;
+                candidate_count = 0;
+                have_best_priority = true;
+            } else if (priority > best_priority) {
+                continue;  // 优先级更低，跳过
+            }
+            if (candidate_count < kMaxCandidates) {
+                candidates[candidate_count++] =
+                    ReadyCandidate{index, flowMailboxIndex(slot.job)};
+            }
         }
-        if (candidate_count < kMaxCandidates) {
-            candidates[candidate_count++] = index;
-        }
-    }
+    };
+    collectReadyCandidates();
 
     if (candidate_count == 0) return SchedulerTakeStatus::NotReady;
 
     // 第二遍：DRR 配额注入
-    std::int64_t max_deficit = -1;
-    for (std::size_t i = 0; i < candidate_count; ++i) {
-        const auto fidx = flowMailboxIndex(slots_[candidates[i]].job);
-        if (fidx < kMailboxCount) {
-            max_deficit = std::max<std::int64_t>(max_deficit, static_cast<std::int64_t>(flow_quotas_[fidx].deficit));
+    const auto refillDrrIfNeeded = [&] {
+        std::int64_t max_deficit = -1;
+        for (std::size_t i = 0; i < candidate_count; ++i) {
+            const auto fidx = candidates[i].flow_index;
+            if (fidx < kMailboxCount) {
+                max_deficit = std::max<std::int64_t>(
+                    max_deficit,
+                    static_cast<std::int64_t>(flow_quotas_[fidx].deficit));
+            }
         }
-    }
-    if (max_deficit <= 0) {  // 全0，注入 quantum
+        if (max_deficit > 0) return;
+
+        // 全0，注入 quantum
         constexpr std::uint32_t kDrrQuantumUs = 1000;
         for (std::size_t i = 0; i < candidate_count; ++i) {
-            const auto fidx = flowMailboxIndex(slots_[candidates[i]].job);
+            const auto fidx = candidates[i].flow_index;
             if (fidx < kMailboxCount) {
                 flow_quotas_[fidx].deficit += kDrrQuantumUs;
             }
         }
-    }
+    };
+    refillDrrIfNeeded();
 
     // 第三遍：DRR 选择。已过 deadline 的任务先按 EDF 抢救；普通固定任务
     // 先看配额和最久未服务，deadline 只作为公平性平局后的排序条件。
-    std::size_t selected = candidates[0];
-    auto betterCandidate = [&](std::size_t candidate_index,
-                               std::size_t selected_index) {
-        const auto& candidate = slots_[candidate_index];
-        const auto& incumbent = slots_[selected_index];
-        const auto candidate_fidx = flowMailboxIndex(candidate.job);
-        const auto incumbent_fidx = flowMailboxIndex(incumbent.job);
+    auto betterCandidate = [&](const ReadyCandidate& candidate_meta,
+                               const ReadyCandidate& incumbent_meta) {
+        const auto& candidate = slots_[candidate_meta.slot_index];
+        const auto& incumbent = slots_[incumbent_meta.slot_index];
+        const auto candidate_fidx = candidate_meta.flow_index;
+        const auto incumbent_fidx = incumbent_meta.flow_index;
         const bool candidate_urgent = candidate.job.deadline_ns <= now_mono_ns;
         const bool incumbent_urgent = incumbent.job.deadline_ns <= now_mono_ns;
         if (candidate_urgent != incumbent_urgent) return candidate_urgent;
@@ -461,14 +474,15 @@ SchedulerTakeStatus InferenceScheduler::tryTake(
         return mailboxIndex(candidate.job) < mailboxIndex(incumbent.job);
     };
 
+    ReadyCandidate selected = candidates[0];
     for (std::size_t i = 1; i < candidate_count; ++i) {
         if (betterCandidate(candidates[i], selected)) {
             selected = candidates[i];
         }
     }
 
-    auto& slot = slots_[selected];
-    const auto fidx = flowMailboxIndex(slot.job);
+    auto& slot = slots_[selected.slot_index];
+    const auto fidx = selected.flow_index;
     const std::uint64_t est_cost = slot.job.estimated_cost_us;
     if (fidx < kMailboxCount) {
         flow_quotas_[fidx].deficit = (flow_quotas_[fidx].deficit >= est_cost) ?

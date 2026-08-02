@@ -168,7 +168,7 @@ private:
  * @code
  *   {
  *       ScopedTimer t(metrics.last_inference_us);  // 构造时开始计时
- *       model->interf(result, false);              // 被计时的代码块
+ *       model->inferPrepared(result);              // 被计时的代码块
  *   } // 离开作用域自动记录耗时到 last_inference_us
  * @endcode
  *

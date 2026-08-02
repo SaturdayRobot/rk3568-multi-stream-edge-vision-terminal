@@ -1413,8 +1413,6 @@ source_stale_ms = 500     # 离线判定阈值
 [visible_inference]
 external_models = coco,ppe       # 外接相机模型
 imx415_models = coco,ppe         # IMX415 模型
-external_models_per_frame = 1   # 每帧推理模型数
-imx415_models_per_frame = 1
 inference_interval_ms = 150      # 推理间隔
 external_reuse_enable = false    # 复用外接相机结果
 ```

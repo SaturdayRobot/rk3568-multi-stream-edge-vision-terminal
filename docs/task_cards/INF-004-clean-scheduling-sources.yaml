@@ -1,0 +1,58 @@
+task_id: INF-004
+title: Refactor scheduling functions for readability
+owner: codex
+reviewer: independent-agent-required
+status: READY_FOR_REVIEW
+
+depends_on:
+  - INF-001
+
+scope:
+  - Preserve existing explanatory comments while making scheduling functions easier to follow.
+  - Extract small local helpers where they make control flow more direct.
+  - Keep the scheduler, worker, and normal job validation behavior unchanged.
+  - Preserve six-stream fairness, bounded queue, stale rejection, and single-worker execution contracts.
+  - Build the RK3568 target after refactoring.
+
+allowed_files:
+  - src/inference/scheduling/inference_job.cpp
+  - src/inference/scheduling/inference_scheduler.cpp
+  - src/inference/scheduling/npu_inference_worker.cpp
+  - docs/task_cards/INF-004-clean-scheduling-sources.yaml
+
+forbidden:
+  - Public scheduling headers and ABI.
+  - Scheduling policy changes.
+  - Queue capacity, stale/high-water semantics, task priority, DRR/EDF behavior.
+  - InferenceService, RKNN runtime, RTSP/V4L2 submission behavior.
+
+acceptance:
+  - The main worker and scheduler functions are easier to scan without removing their explanatory comments.
+  - Existing function signatures and public behavior are unchanged.
+  - Cross-build succeeds.
+  - No formatting whitespace errors.
+
+test_commands:
+  - cmake --build build-aarch64-rk3568 --target rk3568_inspection_terminal -j2
+  - git diff --check
+
+board_test:
+  required: false
+  device: ""
+
+evidence:
+  - diff
+  - build_log: cmake --build build-aarch64-rk3568 --target rk3568_inspection_terminal -j2 passed
+  - diff_check: git diff --check passed
+  - host_test: temporary inference_scheduler_test build/run passed
+  - host_test: temporary npu_inference_worker_test build/run passed
+  - validation_log: scripts/wsl/validate_six_stream_inference.sh had no new scheduling failure; overall run remains blocked by pre-existing record_upload.enable=true policy check
+
+rollback:
+  - Reverse this task diff or restore the previous worktree snapshot.
+
+notes:
+  - docs/six_stream_inference is absent in this workspace, so this task is tracked locally.
+  - Unit test sources exist for scheduling, but no CMake test target is currently wired.
+  - inference_job_test has a pre-existing data mismatch: its NV16 4-byte case keeps the default 640x640 dimensions and fails when run manually.
+  - Evidence level: L3 for temporary host scheduler/worker tests plus L2 cross-build; no board deployment or stability run.
