@@ -5,6 +5,8 @@
 *.swp
 *.swo
 *~
+__pycache__/
+*.py[cod]
 tests/
 # Credentials and machine-local configuration
 *.key
@@ -17,6 +19,18 @@ tests/
 .env.*
 !.env.example
 auto.crt
+cloud_server/data/users.json
+cloud_server/data/devices.json
+cloud_server/data/commands.json
+cloud_server/logs/audit.jsonl
+cloud_server/data/mqtt_provisioning/
+cloud_server/data/mqtt_credentials/
+cloud_server/data/ota_credentials/
+cloud_server/data/device_upload_keys.json
+cloud_server/data/recording_upload_credentials/
+cloud_server/data/packages/
+cloud_server/data/recordings/
+cloud_server/data/telemetry/
 
 # Build and packaging artifacts
 build/
@@ -42,12 +56,11 @@ log/
 *.db-wal
 *.sqlite
 *.sqlite3
-core
-core.*
+/core
+/core.*
 
 # RKNN export intermediates (deployable .rknn models are retained)
 check*_*.onnx
 model/rk3568/*.onnx
 model/rk3568/*_dataset.txt
 model/rk3568/calibration/
-

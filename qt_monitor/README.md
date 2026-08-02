@@ -26,8 +26,8 @@ Qt 面板直接读取该文件；文件超过 30 秒未刷新时页脚显示 `st
 
 ```bash
 cd /userdata/rk3568_inspection_terminal
-./scripts/install_board_services.sh
-./scripts/start_board_services.sh
+./scripts/board/install_board_services.sh
+./scripts/board/start_board_services.sh
 ```
 
 安装脚本会在板端安装 Qt5 依赖、编译 `qt_monitor`，并把二进制安装为：

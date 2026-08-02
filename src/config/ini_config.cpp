@@ -43,8 +43,7 @@ std::string stripInlineComment(const std::string& input) {
 } // namespace
 
 bool IniConfig::load(const std::string& path) {
-    // 清空旧数据，确保重复调用 load 不会累积配置项
-    data_.clear();
+    data_.clear(); // 清空旧数据，确保重复调用 load 不会累积配置项
 
     std::ifstream file(path);
     if (!file.is_open()) {
@@ -55,7 +54,7 @@ bool IniConfig::load(const std::string& path) {
     std::string line;
     while (std::getline(file, line)) {
         // 处理 UTF-8 BOM (EF BB BF)，兼容 Windows 编辑器生成的文件
-        if (!line.empty() && static_cast<unsigned char>(line[0]) == 0xEF) {
+        if (!line.empty() && static_cast<unsigned char>(line[0]) == 0xEF) { // 检查 BOM 起始字节
             if (line.size() >= 3 &&
                 static_cast<unsigned char>(line[1]) == 0xBB &&
                 static_cast<unsigned char>(line[2]) == 0xBF) {
@@ -64,14 +63,14 @@ bool IniConfig::load(const std::string& path) {
         }
 
         // 剥离注释 → 去除首尾空白 → 跳过空行
-        line = stripInlineComment(line);
+        line = stripInlineComment(line); // 去除行内注释
         line = trim(line);
         if (line.empty()) {
             continue;
         }
 
         // 解析 [Section]
-        if (line.front() == '[' && line.back() == ']') {
+        if (line.front() == '[' && line.back() == ']') { // 判断是否为 Section 行
             current_section = trim(line.substr(1, line.size() - 2));
             continue;
         }

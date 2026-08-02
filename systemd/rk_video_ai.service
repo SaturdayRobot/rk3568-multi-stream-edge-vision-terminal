@@ -3,9 +3,9 @@
 
 [Unit]
 Description=RK3568 six-source 2x3 mosaic inference service
-# 等待网络就绪、MQTT Broker 和 3A 服务完成初始化后再启动本服务
-After=network-online.target mosquitto.service rkaiq_3A.service
-Wants=network-online.target mosquitto.service rkaiq_3A.service rk3568_monitor.service
+# 等待网络就绪和 3A 服务完成初始化后再启动本服务；MQTT Broker 不作为视频主链硬依赖。
+After=network-online.target rkaiq_3A.service
+Wants=network-online.target rkaiq_3A.service rk3568_monitor.service
 # /userdata 必须为独立挂载分区，防止误用根文件系统（根分区可能为只读或空间不足）
 RequiresMountsFor=/userdata
 ConditionPathIsMountPoint=/userdata
@@ -16,6 +16,7 @@ Type=simple
 WorkingDirectory=/userdata/rk3568_inspection_terminal
 # 传感器配置文件路径，通过环境变量注入，程序启动时读取
 Environment=EDGE_SENSOR_CONFIG=/userdata/rk3568_inspection_terminal/config/sensors.ini
+Environment=TZ=Asia/Shanghai
 # 可选的环境变量覆盖文件，前缀 "-" 表示文件不存在时不报错
 EnvironmentFile=-/etc/default/rk3568-inspection
 # 依赖服务已由 After/Wants 排序；保留 3 秒给 ISP 和网卡完成最终就绪。

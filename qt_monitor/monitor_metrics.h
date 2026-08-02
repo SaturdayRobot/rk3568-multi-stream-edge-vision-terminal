@@ -3,6 +3,7 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 namespace monitor {
@@ -45,6 +46,8 @@ public:
     double packetLossPercent() const;
 
     QString metricsStatusText() const;
+    QStringList healthIssues() const;
+    QString healthIssueSummary(int max_items = 2) const;
     double processRssKb() const;
 
     double systemCpu() const { return system_cpu_; }

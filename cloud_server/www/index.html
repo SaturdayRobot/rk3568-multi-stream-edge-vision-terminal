@@ -3,951 +3,3622 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>RK3568 边缘终端 OTA 管理平台</title>
+    <title>RK3568 EdgeOps Console</title>
     <style>
+        :root {
+            --ink: #11202b;
+            --muted: #637386;
+            --line: rgba(24, 37, 54, 0.13);
+            --surface: rgba(255, 255, 255, 0.96);
+            --surface-soft: #f4f8fa;
+            --canvas: #eaf1f4;
+            --nav: #14232c;
+            --nav-soft: rgba(255, 255, 255, 0.08);
+            --accent: #0b8f88;
+            --accent-2: #2f6fdb;
+            --accent-soft: #dff6f3;
+            --warn: #c77700;
+            --warn-soft: #fff4df;
+            --danger: #b42318;
+            --danger-soft: #fee4e2;
+            --ok: #087443;
+            --ok-soft: #dcfae6;
+            --shadow: 0 20px 60px rgba(22, 39, 58, 0.13);
+            --shadow-soft: 0 10px 28px rgba(22, 39, 58, 0.08);
+        }
+
         * {
-            margin: 0;
-            padding: 0;
             box-sizing: border-box;
         }
+
+        html,
         body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #f5f7fa;
-            color: #333;
+            margin: 0;
+            min-height: 100%;
+            font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            color: var(--ink);
+            background:
+                linear-gradient(90deg, rgba(31, 48, 65, 0.045) 1px, transparent 1px),
+                linear-gradient(0deg, rgba(31, 48, 65, 0.04) 1px, transparent 1px),
+                var(--canvas);
+            background-size: 42px 42px;
+            letter-spacing: 0;
         }
-        .header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 20px 40px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+
+        body {
+            min-width: 320px;
         }
-        .header h1 {
-            font-size: 24px;
-            margin-bottom: 5px;
+
+        button,
+        input,
+        select,
+        textarea {
+            font: inherit;
         }
-        .header .status {
-            font-size: 14px;
-            opacity: 0.9;
+
+        button {
+            border: 0;
         }
-        .container {
-            max-width: 1400px;
-            margin: 0 auto;
-            padding: 20px 40px;
-        }
-        .card {
-            background: white;
-            border-radius: 10px;
-            padding: 20px;
-            margin-bottom: 20px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.05);
-        }
-        .card h2 {
-            font-size: 18px;
-            margin-bottom: 15px;
-            color: #444;
-            border-bottom: 2px solid #667eea;
-            padding-bottom: 10px;
-        }
-        .device-list {
+
+        .login-screen {
+            min-height: 100vh;
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
-            gap: 15px;
+            grid-template-columns: minmax(340px, 500px) 1fr;
+            background:
+                linear-gradient(90deg, #14232c 0%, #182c36 52%, #e7eef2 52%, #e7eef2 100%);
         }
-        .device-card {
-            background: #f8f9fa;
+
+        .login-panel {
+            align-self: center;
+            margin: 48px;
+            padding: 36px;
+            background: var(--surface);
             border-radius: 8px;
-            padding: 15px;
-            border-left: 4px solid #ddd;
-            cursor: pointer;
-            transition: all 0.2s;
+            border: 1px solid rgba(255, 255, 255, 0.72);
+            box-shadow: var(--shadow);
+            position: relative;
+            overflow: hidden;
         }
-        .device-card:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+
+        .login-panel::before {
+            content: "";
+            position: absolute;
+            inset: 0 0 auto 0;
+            height: 4px;
+            background: linear-gradient(90deg, var(--accent), var(--accent-2), var(--warn));
         }
-        .device-card.online {
-            border-left-color: #4caf50;
-        }
-        .device-card.offline {
-            border-left-color: #f44336;
-        }
-        .device-name {
-            font-weight: 600;
-            font-size: 16px;
-            margin-bottom: 8px;
-        }
-        .device-info {
-            font-size: 13px;
-            color: #666;
-        }
-        .device-info span {
-            margin-right: 15px;
-        }
-        .device-actions {
-            margin-top: 12px;
-            display: flex;
-            gap: 8px;
-            flex-wrap: wrap;
-        }
-        .btn {
-            padding: 6px 12px;
-            border: none;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 13px;
-            transition: all 0.2s;
-        }
-        .btn-primary {
-            background: #667eea;
-            color: white;
-        }
-        .btn-primary:hover {
-            background: #5568d3;
-        }
-        .btn-success {
-            background: #4caf50;
-            color: white;
-        }
-        .btn-success:hover {
-            background: #43a047;
-        }
-        .btn-warning {
-            background: #ff9800;
-            color: white;
-        }
-        .btn-warning:hover {
-            background: #fb8c00;
-        }
-        .btn-danger {
-            background: #f44336;
-            color: white;
-        }
-        .btn-danger:hover {
-            background: #e53935;
-        }
-        .btn-secondary {
-            background: #6c757d;
-            color: white;
-        }
-        .btn-secondary:hover {
-            background: #5a6268;
-        }
-        .btn:disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
-        }
-        .modal {
-            display: none;
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(0,0,0,0.5);
-            z-index: 1000;
-        }
-        .modal.active {
+
+        .login-brand {
             display: flex;
             align-items: center;
-            justify-content: center;
+            gap: 12px;
+            margin-bottom: 32px;
         }
-        .modal-content {
-            background: white;
-            border-radius: 10px;
-            padding: 25px;
-            max-width: 700px;
-            width: 90%;
-            max-height: 80vh;
+
+        .brand-mark {
+            width: 38px;
+            height: 38px;
+            border-radius: 8px;
+            display: grid;
+            place-items: center;
+            background: linear-gradient(135deg, var(--accent), #19b59f);
+            color: #fff;
+            font-weight: 800;
+            box-shadow: 0 12px 28px rgba(11, 143, 136, 0.22);
+        }
+
+        .login-panel h1 {
+            margin: 0;
+            font-size: 22px;
+            line-height: 1.2;
+        }
+
+        .login-panel .subtle {
+            margin: 6px 0 0;
+            color: var(--muted);
+            font-size: 13px;
+        }
+
+        .field {
+            display: grid;
+            gap: 7px;
+            margin-bottom: 16px;
+        }
+
+        label {
+            color: #344054;
+            font-size: 13px;
+            font-weight: 650;
+        }
+
+        input,
+        select,
+        textarea {
+            width: 100%;
+            border: 1px solid var(--line);
+            border-radius: 6px;
+            background: #fff;
+            color: var(--ink);
+            padding: 10px 12px;
+            outline: none;
+            transition: border-color 0.15s, box-shadow 0.15s;
+        }
+
+        input:focus,
+        select:focus,
+        textarea:focus {
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px rgba(15,139,141,0.12);
+        }
+
+        textarea {
+            min-height: 116px;
+            resize: vertical;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 12px;
+        }
+
+        .login-visual {
+            position: relative;
+            overflow: hidden;
+            display: grid;
+            place-items: center;
+            padding: 48px;
+            background:
+                linear-gradient(90deg, rgba(31, 48, 65, 0.05) 1px, transparent 1px),
+                linear-gradient(0deg, rgba(31, 48, 65, 0.05) 1px, transparent 1px),
+                #e7eef2;
+            background-size: 44px 44px;
+        }
+
+        .preview-shell {
+            width: min(760px, 96%);
+            min-height: 560px;
+            border-radius: 8px;
+            border: 1px solid rgba(24, 37, 54, 0.12);
+            background: rgba(255, 255, 255, 0.78);
+            box-shadow: var(--shadow);
+            backdrop-filter: blur(14px);
+            overflow: hidden;
+        }
+
+        .preview-head {
+            min-height: 56px;
+            padding: 14px 18px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            border-bottom: 1px solid var(--line);
+            background: rgba(255,255,255,0.68);
+        }
+
+        .preview-head strong {
+            font-size: 14px;
+        }
+
+        .preview-head span {
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .preview-body {
+            padding: 18px;
+            display: grid;
+            grid-template-columns: 1.15fr 0.85fr;
+            gap: 16px;
+        }
+
+        .preview-map {
+            min-height: 362px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background:
+                linear-gradient(90deg, rgba(11, 143, 136, 0.08) 1px, transparent 1px),
+                linear-gradient(0deg, rgba(47, 111, 219, 0.07) 1px, transparent 1px),
+                #f8fbfc;
+            background-size: 32px 32px;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .trace-line {
+            position: absolute;
+            height: 2px;
+            background: linear-gradient(90deg, transparent, rgba(11,143,136,0.8), transparent);
+            transform-origin: left center;
+        }
+
+        .trace-line.a { width: 230px; top: 118px; left: 102px; transform: rotate(17deg); }
+        .trace-line.b { width: 260px; top: 210px; left: 112px; transform: rotate(-11deg); }
+        .trace-line.c { width: 215px; top: 258px; left: 88px; transform: rotate(22deg); }
+
+        .hub,
+        .edge-node {
+            position: absolute;
+            border-radius: 8px;
+            border: 1px solid rgba(11,143,136,0.18);
+            background: rgba(255,255,255,0.92);
+            box-shadow: var(--shadow-soft);
+            padding: 10px 12px;
+        }
+
+        .hub {
+            left: 44px;
+            top: 148px;
+            width: 138px;
+        }
+
+        .hub strong,
+        .edge-node strong {
+            display: block;
+            font-size: 13px;
+        }
+
+        .hub span,
+        .edge-node span {
+            display: block;
+            margin-top: 5px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .edge-node.a { right: 34px; top: 74px; width: 156px; }
+        .edge-node.b { right: 54px; top: 190px; width: 172px; }
+        .edge-node.c { right: 88px; bottom: 44px; width: 148px; }
+
+        .stage-stack {
+            display: grid;
+            gap: 11px;
+        }
+
+        .stage {
+            min-height: 82px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: #fff;
+            padding: 12px;
+            box-shadow: var(--shadow-soft);
+        }
+
+        .stage span {
+            display: block;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .stage strong {
+            display: block;
+            margin-top: 8px;
+            font-size: 18px;
+        }
+
+        .stage .bar {
+            height: 6px;
+            margin-top: 12px;
+            border-radius: 999px;
+            background: #e7eef2;
+            overflow: hidden;
+        }
+
+        .stage .bar i {
+            display: block;
+            height: 100%;
+            border-radius: inherit;
+            background: linear-gradient(90deg, var(--accent), var(--accent-2));
+        }
+
+        .preview-foot {
+            padding: 0 18px 18px;
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 12px;
+        }
+
+        .mini-metric {
+            min-height: 76px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: rgba(255,255,255,0.82);
+            padding: 12px;
+        }
+
+        .mini-metric span {
+            display: block;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .mini-metric strong {
+            display: block;
+            margin-top: 9px;
+            font-size: 22px;
+        }
+
+        .app {
+            min-height: 100vh;
+            display: grid;
+            grid-template-columns: 248px 1fr;
+        }
+
+        .app.locked {
+            display: none;
+        }
+
+        .sidebar {
+            background:
+                linear-gradient(180deg, rgba(11,143,136,0.18), transparent 34%),
+                linear-gradient(90deg, rgba(255,255,255,0.035) 1px, transparent 1px),
+                var(--nav);
+            background-size: auto, 36px 36px, auto;
+            color: #d0d7e2;
+            padding: 22px 18px;
+            display: flex;
+            flex-direction: column;
+            gap: 22px;
+            border-right: 1px solid rgba(255,255,255,0.08);
+            position: sticky;
+            top: 0;
+            height: 100vh;
             overflow-y: auto;
         }
-        .modal-header {
+
+        .sidebar .brand {
+            display: flex;
+            align-items: center;
+            gap: 11px;
+            color: #fff;
+        }
+
+        .sidebar .brand strong {
+            display: block;
+            font-size: 15px;
+        }
+
+        .sidebar .brand span {
+            display: block;
+            margin-top: 2px;
+            color: #9aa7b8;
+            font-size: 12px;
+        }
+
+        .nav {
+            display: grid;
+            gap: 6px;
+        }
+
+        .nav button {
+            width: 100%;
+            min-height: 38px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: #cbd5e1;
+            background: transparent;
+            border-radius: 6px;
+            padding: 8px 10px;
+            cursor: pointer;
+            text-align: left;
+        }
+
+        .nav button.active,
+        .nav button:hover {
+            background: var(--nav-soft);
+            color: #fff;
+            box-shadow: inset 3px 0 0 var(--accent);
+        }
+
+        .nav-icon {
+            width: 18px;
+            height: 18px;
+            border: 1.5px solid currentColor;
+            border-radius: 5px;
+            position: relative;
+            flex: 0 0 auto;
+        }
+
+        .nav-icon::after {
+            content: "";
+            position: absolute;
+            width: 5px;
+            height: 5px;
+            right: 3px;
+            bottom: 3px;
+            background: currentColor;
+            border-radius: 50%;
+        }
+
+        .side-status {
+            margin-top: auto;
+            padding: 14px;
+            border-radius: 8px;
+            background: rgba(255,255,255,0.06);
+            border: 1px solid rgba(255,255,255,0.08);
+            font-size: 12px;
+        }
+
+        .side-status div {
+            display: flex;
+            justify-content: space-between;
+            gap: 10px;
+            margin-top: 8px;
+        }
+
+        .main {
+            min-width: 0;
+            display: flex;
+            flex-direction: column;
+            background:
+                linear-gradient(90deg, rgba(24, 37, 54, 0.045) 1px, transparent 1px),
+                linear-gradient(0deg, rgba(24, 37, 54, 0.035) 1px, transparent 1px),
+                var(--canvas);
+            background-size: 42px 42px;
+        }
+
+        .topbar {
+            min-height: 70px;
+            padding: 14px 28px;
+            background: rgba(255,255,255,0.86);
+            border-bottom: 1px solid var(--line);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 18px;
+            position: sticky;
+            top: 0;
+            z-index: 20;
+            backdrop-filter: blur(12px);
+        }
+
+        .page-title h2 {
+            margin: 0;
+            font-size: 20px;
+        }
+
+        .page-title span {
+            display: block;
+            margin-top: 4px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .top-actions {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+        }
+
+        .content {
+            padding: 24px 28px 32px;
+            display: grid;
+            gap: 18px;
+        }
+
+        .command-layout {
+            display: grid;
+            gap: 18px;
+        }
+
+        .command-layout > .panel {
+            min-width: 0;
+        }
+
+        .section {
+            display: none;
+        }
+
+        .section.active {
+            display: grid;
+            gap: 18px;
+        }
+
+        .metric-grid {
+            display: grid;
+            grid-template-columns: repeat(12, minmax(0, 1fr));
+            gap: 18px;
+        }
+
+        .metric {
+            grid-column: span 3;
+            min-height: 96px;
+            background: var(--surface);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 16px;
+            display: grid;
+            align-content: space-between;
+            box-shadow: var(--shadow-soft);
+            position: relative;
+            overflow: hidden;
+        }
+
+        .metric::before {
+            content: "";
+            position: absolute;
+            inset: 0 0 auto 0;
+            height: 3px;
+            background: var(--accent);
+        }
+
+        .metric:nth-child(2)::before {
+            background: var(--ok);
+        }
+
+        .metric:nth-child(3)::before {
+            background: var(--accent-2);
+        }
+
+        .metric:nth-child(4)::before {
+            background: var(--warn);
+        }
+
+        .metric span {
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .metric strong {
+            margin-top: 12px;
+            font-size: 28px;
+            line-height: 1;
+        }
+
+        .metric small {
+            margin-top: 8px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .workspace {
+            display: grid;
+            grid-template-columns: repeat(12, minmax(0, 1fr));
+            gap: 18px;
+            align-items: start;
+        }
+
+        .workspace > .panel:first-child {
+            grid-column: span 5;
+        }
+
+        .workspace > .panel:last-child {
+            grid-column: span 7;
+        }
+
+        .recording-list-panel {
+            position: sticky;
+            top: 88px;
+            max-height: calc(100vh - 112px);
+            display: flex;
+            flex-direction: column;
+        }
+
+        .recording-list-panel .panel-body {
+            min-height: 0;
+            overflow: auto;
+        }
+
+        .panel {
+            background: var(--surface);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: var(--shadow-soft);
+        }
+
+        .panel-head {
+            min-height: 54px;
+            padding: 14px 16px;
+            border-bottom: 1px solid var(--line);
+            background: rgba(255,255,255,0.72);
+            display: grid;
+            grid-template-columns: minmax(96px, max-content) minmax(0, auto);
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .panel-head h3 {
+            margin: 0;
+            font-size: 15px;
+            white-space: nowrap;
+        }
+
+        .panel-body {
+            padding: 16px;
+        }
+
+        .toolbar {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .search {
+            min-width: 220px;
+            justify-self: end;
+        }
+
+        .device-list {
+            display: grid;
+            gap: 8px;
+            max-height: 560px;
+            overflow: auto;
+            padding: 12px;
+        }
+
+        .device-row {
+            width: 100%;
+            display: grid;
+            grid-template-columns: 1fr auto;
+            gap: 12px;
+            align-items: center;
+            padding: 12px;
+            background: #fff;
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            cursor: pointer;
+            text-align: left;
+            box-shadow: 0 1px 0 rgba(24,37,54,0.04);
+        }
+
+        .device-row:hover,
+        .device-row.selected {
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px rgba(15,139,141,0.08);
+        }
+
+        .device-row strong {
+            display: block;
+            font-size: 14px;
+        }
+
+        .device-row span {
+            display: block;
+            margin-top: 4px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 24px;
+            padding: 3px 8px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 700;
+            white-space: nowrap;
+        }
+
+        .pill.ok {
+            color: var(--ok);
+            background: var(--ok-soft);
+        }
+
+        .pill.warn {
+            color: var(--warn);
+            background: var(--warn-soft);
+        }
+
+        .pill.danger {
+            color: var(--danger);
+            background: var(--danger-soft);
+        }
+
+        .pill.neutral {
+            color: #344054;
+            background: #eef2f6;
+        }
+
+        .detail-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(120px, 1fr));
+            gap: 10px;
+        }
+
+        .fact {
+            min-height: 76px;
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 12px;
+            background: var(--surface-soft);
+        }
+
+        .fact span {
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .fact strong {
+            display: block;
+            margin-top: 8px;
+            font-size: 14px;
+            overflow-wrap: anywhere;
+        }
+
+        .command-strip {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(120px, 1fr));
+            gap: 10px;
+            margin-top: 16px;
+        }
+
+        .btn {
+            min-height: 36px;
+            border-radius: 6px;
+            padding: 8px 12px;
+            cursor: pointer;
+            font-weight: 700;
+            color: #fff;
+            background: #344054;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            white-space: nowrap;
+        }
+
+        .btn:hover {
+            filter: brightness(0.96);
+        }
+
+        .btn.primary {
+            background: var(--accent);
+        }
+
+        .btn.light {
+            color: #344054;
+            background: #eef2f6;
+        }
+
+        .btn.warn {
+            background: var(--warn);
+        }
+
+        .btn.danger {
+            background: var(--danger);
+        }
+
+        .btn.ghost {
+            color: #d0d7e2;
+            border: 1px solid rgba(255,255,255,0.2);
+            background: transparent;
+        }
+
+        .btn:disabled {
+            opacity: 0.48;
+            cursor: not-allowed;
+        }
+
+        .two-col {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(280px, 1fr));
+            gap: 18px;
+        }
+
+        .package-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(180px, 1fr));
+            gap: 14px;
+        }
+
+        .package-channel {
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 14px;
+            background: var(--surface);
+            display: grid;
+            gap: 12px;
+            box-shadow: var(--shadow-soft);
+            position: relative;
+            overflow: hidden;
+        }
+
+        .package-channel::before {
+            content: "";
+            position: absolute;
+            inset: 0 0 auto 0;
+            height: 3px;
+            background: var(--accent);
+        }
+
+        .package-channel:nth-child(2)::before {
+            background: var(--accent-2);
+        }
+
+        .package-channel:nth-child(3)::before {
+            background: var(--warn);
+        }
+
+        .package-channel:nth-child(4)::before {
+            background: var(--ok);
+        }
+
+        .package-channel h4 {
+            margin: 0;
+            font-size: 14px;
+        }
+
+        .file-input {
+            position: relative;
+            min-height: 76px;
+            border: 1px dashed #b8c2cc;
+            border-radius: 8px;
+            background: var(--surface-soft);
+            display: grid;
+            place-items: center;
+            color: var(--muted);
+            font-size: 12px;
+            cursor: pointer;
+            text-align: center;
+            padding: 10px;
+        }
+
+        .file-input input {
+            position: absolute;
+            inset: 0;
+            opacity: 0;
+            cursor: pointer;
+        }
+
+        .package-list {
+            display: grid;
+            gap: 8px;
+            max-height: 280px;
+            overflow: auto;
+        }
+
+        .package-item,
+        .audit-item,
+        .command-item {
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 11px;
+            background: #fff;
+        }
+
+        .package-item strong,
+        .audit-item strong,
+        .command-item strong {
+            display: block;
+            font-size: 13px;
+            overflow-wrap: anywhere;
+        }
+
+        .package-item span,
+        .audit-item span,
+        .command-item span {
+            display: block;
+            margin-top: 5px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .audit-list {
+            display: grid;
+            gap: 0;
+        }
+
+        .audit-row {
+            display: grid;
+            grid-template-columns: 154px 18px minmax(0, 1fr) auto;
+            gap: 14px;
+            align-items: start;
+            padding: 15px 0;
+            border-bottom: 1px solid var(--line);
+        }
+
+        .audit-row:last-child {
+            border-bottom: 0;
+        }
+
+        .audit-time {
+            color: var(--muted);
+            font-size: 12px;
+            line-height: 1.5;
+            text-align: right;
+        }
+
+        .audit-marker {
+            position: relative;
+            width: 12px;
+            height: 12px;
+            margin-top: 3px;
+            border: 3px solid var(--ok);
+            border-radius: 50%;
+            background: #fff;
+        }
+
+        .audit-marker::after {
+            content: "";
+            position: absolute;
+            top: 10px;
+            left: 2px;
+            width: 2px;
+            height: calc(100% + 35px);
+            background: var(--line);
+        }
+
+        .audit-row:last-child .audit-marker::after {
+            display: none;
+        }
+
+        .audit-row.failed .audit-marker {
+            border-color: var(--danger);
+        }
+
+        .audit-main {
+            min-width: 0;
+        }
+
+        .audit-main strong {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+            font-size: 14px;
+        }
+
+        .audit-event-code {
+            color: var(--muted);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 11px;
+            font-weight: 500;
+        }
+
+        .audit-meta {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px 12px;
+            margin-top: 6px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .audit-detail {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-top: 8px;
+        }
+
+        .audit-detail code,
+        .audit-hash {
+            max-width: 100%;
+            padding: 3px 6px;
+            border-radius: 4px;
+            background: var(--surface-soft);
+            color: #526174;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 11px;
+            overflow-wrap: anywhere;
+        }
+
+        .audit-hash {
+            align-self: start;
+            white-space: nowrap;
+        }
+
+        .audit-count {
+            color: var(--muted);
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        .command-progress {
+            height: 5px;
+            margin-top: 9px;
+            overflow: hidden;
+            border-radius: 3px;
+            background: #e8edf2;
+        }
+
+        .command-progress i {
+            display: block;
+            height: 100%;
+            background: var(--accent);
+            transition: width 180ms ease;
+        }
+
+        .command-history-panel .panel-body {
+            padding: 0;
+            background: #0f1720;
+        }
+
+        .terminal-log {
+            min-height: 310px;
+            max-height: 600px;
+            overflow: auto;
+            padding: 8px 16px 14px;
+            background:
+                linear-gradient(180deg, rgba(255,255,255,0.03), transparent 42%),
+                #0f1720;
+            color: #d8e2ec;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+            font-size: 12px;
+        }
+
+        .terminal-log .empty-state {
+            min-height: 260px;
+            border: 1px dashed rgba(216,226,236,0.22);
+            background: transparent;
+            color: #8ea0b4;
+        }
+
+        .command-log-entry {
+            padding: 12px 0 13px;
+            border-bottom: 1px solid rgba(216,226,236,0.12);
+        }
+
+        .command-log-entry:last-child {
+            border-bottom: 0;
+        }
+
+        .command-log-line {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+            line-height: 1.6;
+        }
+
+        .command-log-line::before {
+            content: "$";
+            color: #5eead4;
+            font-weight: 800;
+        }
+
+        .command-log-time {
+            color: #8194a8;
+        }
+
+        .command-log-command {
+            color: #f2f7fb;
+            font-weight: 700;
+        }
+
+        .command-log-entry .pill {
+            min-height: 20px;
+            padding: 2px 7px;
+            font-size: 11px;
+            border: 0;
+        }
+
+        .command-log-entry .pill.neutral {
+            color: #b8c5d4;
+            background: rgba(184,197,212,0.14);
+        }
+
+        .command-log-meta,
+        .command-log-message,
+        .command-log-result {
+            margin: 4px 0 0 18px;
+            color: #9fb0c1;
+            line-height: 1.55;
+            overflow-wrap: anywhere;
+        }
+
+        .command-log-message {
+            color: #c5d0dc;
+        }
+
+        .command-log-result {
+            color: #dce7f1;
+        }
+
+        .command-log-progress {
+            height: 4px;
+            margin: 8px 0 0 18px;
+            overflow: hidden;
+            border-radius: 2px;
+            background: rgba(216,226,236,0.16);
+        }
+
+        .command-log-progress i {
+            display: block;
+            height: 100%;
+            background: #5eead4;
+        }
+
+        .package-item strong .pill,
+        .command-item strong .pill {
+            display: inline-flex;
+            margin: 0 0 0 6px;
+        }
+
+        .form-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(160px, 1fr));
+            gap: 12px;
+        }
+
+        .form-grid .span-2 {
+            grid-column: 1 / -1;
+        }
+
+        .empty-state {
+            min-height: 120px;
+            display: grid;
+            place-items: center;
+            color: var(--muted);
+            background: var(--surface-soft);
+            border: 1px dashed #c8d1dc;
+            border-radius: 8px;
+            text-align: center;
+            padding: 18px;
+        }
+
+        .monitor-kpis {
+            display: grid;
+            grid-template-columns: repeat(6, minmax(120px, 1fr));
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+
+        .monitor-kpi {
+            min-height: 96px;
+            padding: 14px;
+            border: 1px solid var(--line);
+            border-top: 3px solid var(--accent);
+            border-radius: 8px;
+            background: var(--surface);
+            box-shadow: var(--shadow-soft);
+        }
+
+        .monitor-kpi:nth-child(2) { border-top-color: var(--ok); }
+        .monitor-kpi:nth-child(3) { border-top-color: var(--accent-2); }
+        .monitor-kpi:nth-child(4) { border-top-color: var(--warn); }
+        .monitor-kpi:nth-child(5) { border-top-color: #d4516f; }
+        .monitor-kpi:nth-child(6) { border-top-color: #4b7bec; }
+
+        .monitor-kpi span,
+        .monitor-kpi small {
+            display: block;
+            color: var(--muted);
+            font-size: 11px;
+        }
+
+        .monitor-kpi strong {
+            display: block;
+            margin: 9px 0 5px;
+            font-size: 23px;
+            line-height: 1;
+        }
+
+        .telemetry-stack {
+            display: grid;
+            gap: 18px;
+        }
+
+        .telemetry-table-wrap { overflow-x: auto; }
+
+        .telemetry-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+        }
+
+        .telemetry-table th,
+        .telemetry-table td {
+            height: 42px;
+            padding: 8px 10px;
+            border-bottom: 1px solid var(--line);
+            text-align: right;
+            white-space: nowrap;
+        }
+
+        .telemetry-table th {
+            color: var(--muted);
+            font-weight: 700;
+            background: var(--surface-soft);
+        }
+
+        .telemetry-table th:first-child,
+        .telemetry-table td:first-child {
+            text-align: left;
+            font-weight: 700;
+        }
+
+        .chart-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(280px, 1fr));
+        }
+
+        .chart-cell {
+            min-width: 0;
+            padding: 14px;
+            border-right: 1px solid var(--line);
+            border-bottom: 1px solid var(--line);
+        }
+
+        .chart-cell:nth-child(2n) { border-right: 0; }
+        .chart-cell:nth-last-child(-n + 2) { border-bottom: 0; }
+
+        .chart-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            min-height: 28px;
+            margin-bottom: 8px;
+        }
+
+        .chart-head strong { font-size: 13px; }
+        .chart-head span { color: var(--muted); font-size: 11px; }
+
+        .chart-canvas {
+            display: block;
+            width: 100%;
+            height: 190px;
+        }
+
+        .scheduler-grid {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(100px, 1fr));
+            gap: 1px;
+            background: var(--line);
+        }
+
+        .scheduler-cell {
+            min-height: 74px;
+            padding: 12px;
+            background: var(--surface);
+        }
+
+        .scheduler-cell span { color: var(--muted); font-size: 11px; }
+        .scheduler-cell strong { display: block; margin-top: 8px; font-size: 17px; }
+
+        .ota-action-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(220px, 1fr));
+            gap: 18px;
+            margin-bottom: 18px;
+        }
+
+        .release-summary {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(120px, 1fr));
+            gap: 10px;
+        }
+
+        .drawer {
+            position: fixed;
+            inset: 0;
+            display: none;
+            background: rgba(15, 23, 42, 0.42);
+            z-index: 50;
+        }
+
+        .drawer.active {
+            display: grid;
+            justify-items: end;
+        }
+
+        .drawer-panel {
+            width: min(520px, 100%);
+            height: 100%;
+            background: #fff;
+            box-shadow: var(--shadow);
+            display: flex;
+            flex-direction: column;
+        }
+
+        .drawer-head {
+            padding: 18px 20px;
+            border-bottom: 1px solid var(--line);
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 20px;
+            gap: 12px;
         }
-        .modal-header h3 {
-            font-size: 18px;
+
+        .drawer-head h3 {
+            margin: 0;
+            font-size: 16px;
         }
-        .modal-close {
-            background: none;
-            border: none;
-            font-size: 24px;
-            cursor: pointer;
-            color: #999;
+
+        .drawer-body {
+            padding: 18px 20px;
+            overflow: auto;
+            display: grid;
+            gap: 14px;
         }
-        .modal-close:hover {
-            color: #333;
-        }
-        .form-group {
-            margin-bottom: 15px;
-        }
-        .form-group label {
-            display: block;
-            margin-bottom: 5px;
-            font-weight: 500;
-            color: #555;
-        }
-        .form-group input,
-        .form-group select,
-        .form-group textarea {
-            width: 100%;
-            padding: 10px;
-            border: 1px solid #ddd;
-            border-radius: 5px;
-            font-size: 14px;
-        }
-        .form-group textarea {
-            min-height: 100px;
-            font-family: monospace;
-        }
-        .form-row {
+
+        .drawer-foot {
+            margin-top: auto;
+            padding: 16px 20px;
+            border-top: 1px solid var(--line);
             display: flex;
-            gap: 15px;
+            justify-content: flex-end;
+            gap: 10px;
         }
-        .form-row .form-group {
-            flex: 1;
-        }
-        .tabs {
-            display: flex;
-            gap: 5px;
-            margin-bottom: 20px;
-            border-bottom: 2px solid #eee;
-        }
-        .tab {
-            padding: 10px 20px;
-            background: none;
-            border: none;
-            cursor: pointer;
-            font-size: 14px;
-            color: #666;
-            border-bottom: 2px solid transparent;
-            margin-bottom: -2px;
-        }
-        .tab.active {
-            color: #667eea;
-            border-bottom-color: #667eea;
-        }
-        .tab-content {
-            display: none;
-        }
-        .tab-content.active {
-            display: block;
-        }
-        .command-history {
-            max-height: 300px;
-            overflow-y: auto;
-        }
-        .command-item {
-            padding: 10px;
-            border-bottom: 1px solid #eee;
-        }
-        .command-item:last-child {
-            border-bottom: none;
-        }
-        .command-type {
-            font-weight: 600;
-            color: #667eea;
-        }
-        .command-time {
-            font-size: 12px;
-            color: #999;
-        }
-        .command-status {
-            display: inline-block;
-            padding: 2px 8px;
-            border-radius: 3px;
-            font-size: 12px;
-            margin-left: 10px;
-        }
-        .command-status.success {
-            background: #e8f5e9;
-            color: #4caf50;
-        }
-        .command-status.pending {
-            background: #fff3e0;
-            color: #ff9800;
-        }
-        .command-status.failed {
-            background: #ffebee;
-            color: #f44336;
-        }
-        .empty-state {
-            text-align: center;
-            padding: 40px;
-            color: #999;
-        }
-        .stats-bar {
-            display: flex;
-            gap: 30px;
-            padding: 15px 0;
-        }
-        .stat-item {
-            text-align: center;
-        }
-        .stat-value {
-            font-size: 28px;
-            font-weight: 600;
-            color: #667eea;
-        }
-        .stat-label {
-            font-size: 12px;
-            color: #999;
-        }
-        .refresh-info {
-            font-size: 12px;
-            color: #999;
-            text-align: right;
-            margin-bottom: 10px;
-        }
+
         .toast {
             position: fixed;
-            bottom: 20px;
-            right: 20px;
-            padding: 15px 25px;
+            right: 22px;
+            bottom: 22px;
+            max-width: min(420px, calc(100vw - 44px));
+            padding: 13px 15px;
+            color: #fff;
+            background: #344054;
             border-radius: 8px;
-            color: white;
-            font-size: 14px;
-            z-index: 2000;
-            animation: slideIn 0.3s ease;
+            box-shadow: var(--shadow);
+            display: none;
+            z-index: 80;
+            font-size: 13px;
         }
-        .toast.success {
-            background: #4caf50;
-        }
+
         .toast.error {
-            background: #f44336;
+            background: var(--danger);
         }
-        @keyframes slideIn {
-            from { transform: translateX(100%); opacity: 0; }
-            to { transform: translateX(0); opacity: 1; }
+
+        .toast.success {
+            background: var(--ok);
         }
-        .loading {
-            display: inline-block;
-            width: 16px;
-            height: 16px;
-            border: 2px solid #fff;
-            border-top-color: transparent;
-            border-radius: 50%;
-            animation: spin 0.8s linear infinite;
-        }
-        @keyframes spin {
-            to { transform: rotate(360deg); }
-        }
+
         pre {
-            background: #f5f5f5;
+            margin: 8px 0 0;
+            max-height: 180px;
+            overflow: auto;
             padding: 10px;
-            border-radius: 5px;
-            overflow-x: auto;
+            border-radius: 6px;
+            background: #101828;
+            color: #e4e7ec;
             font-size: 12px;
+        }
+
+        @media (max-width: 1100px) {
+            .app {
+                grid-template-columns: 1fr;
+            }
+
+            .sidebar {
+                position: sticky;
+                top: 0;
+                z-index: 30;
+                height: auto;
+                max-height: none;
+                flex-direction: row;
+                align-items: center;
+                overflow: auto;
+            }
+
+            .recording-list-panel {
+                position: static;
+                max-height: none;
+            }
+
+            .nav {
+                grid-auto-flow: column;
+                grid-auto-columns: max-content;
+            }
+
+            .side-status {
+                display: none;
+            }
+
+            .workspace,
+            .two-col {
+                grid-template-columns: 1fr;
+            }
+
+            .workspace > .panel:first-child,
+            .workspace > .panel:last-child {
+                grid-column: auto;
+            }
+
+            .metric-grid,
+            .package-grid,
+            .monitor-kpis {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .metric {
+                grid-column: span 1;
+            }
+        }
+
+        @media (max-width: 720px) {
+            .login-screen {
+                grid-template-columns: 1fr;
+            }
+
+            .login-panel {
+                margin: 20px;
+            }
+
+            .login-visual {
+                display: none;
+            }
+
+            .topbar {
+                align-items: flex-start;
+                flex-direction: column;
+                padding: 14px 18px;
+            }
+
+            .content {
+                padding: 16px;
+            }
+
+            .metric-grid,
+            .package-grid,
+            .monitor-kpis,
+            .chart-grid,
+            .scheduler-grid,
+            .ota-action-grid,
+            .command-strip,
+            .detail-grid,
+            .form-grid,
+            .recording-list {
+                grid-template-columns: 1fr;
+            }
+
+            .chart-cell,
+            .chart-cell:nth-child(2n),
+            .chart-cell:nth-last-child(-n + 2) {
+                border-right: 0;
+                border-bottom: 1px solid var(--line);
+            }
+
+            .metric {
+                grid-column: auto;
+            }
+
+            .form-grid .span-2 {
+                grid-column: auto;
+            }
+
+            .search {
+                min-width: 100%;
+            }
+        }
+
+        /* 录制列表样式 */
+        .recording-list {
+            display: grid;
+            gap: 10px;
+        }
+
+        .recording-item {
+            display: grid;
+            grid-template-columns: 1fr auto;
+            gap: 12px;
+            align-items: center;
+            padding: 12px;
+            background: #fff;
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            cursor: pointer;
+            transition: border-color 0.15s;
+        }
+
+        .recording-item:hover {
+            border-color: var(--accent);
+        }
+
+        .recording-item.selected {
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px rgba(15,139,141,0.08);
+        }
+
+        .recording-info strong {
+            display: block;
+            font-size: 13px;
+        }
+
+        .recording-info span {
+            display: block;
+            margin-top: 4px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .recording-actions {
+            display: flex;
+            gap: 8px;
+        }
+
+        .recording-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 22px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 700;
+            margin-left: 6px;
+        }
+
+        .recording-badge.person { color: #0f8b8d; background: #dff6f3; }
+        .recording-badge.fire { color: #b42318; background: #fee4e2; }
+        .recording-badge.ppe { color: #d27a00; background: #fff4df; }
+        .recording-badge.other { color: #344054; background: #eef2f6; }
+
+        .recording-table-wrap {
+            overflow-x: auto;
+        }
+
+        .recording-table {
+            width: 100%;
+            border-collapse: collapse;
+            min-width: 520px;
+        }
+
+        .recording-table th,
+        .recording-table td {
+            padding: 11px 10px;
+            border-bottom: 1px solid var(--line);
+            text-align: left;
+            vertical-align: middle;
+        }
+
+        .recording-table th {
+            color: var(--muted);
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            background: var(--surface-soft);
+        }
+
+        .recording-table tbody tr {
+            cursor: pointer;
+            transition: background 0.15s;
+        }
+
+        .recording-table tbody tr:hover,
+        .recording-table tbody tr.selected {
+            background: var(--accent-soft);
+        }
+
+        .recording-table td {
+            color: #526174;
+            font-size: 12px;
+        }
+
+        .recording-table td strong {
+            display: block;
+            color: var(--ink);
+            font-size: 13px;
+        }
+
+        .recording-table td small {
+            display: block;
+            margin-top: 4px;
+            color: var(--muted);
+            font-size: 11px;
+        }
+
+        .recording-table .recording-actions {
+            justify-content: flex-end;
+        }
+
+        .recording-table .btn {
+            min-height: 30px;
+            padding: 6px 9px;
+            font-size: 12px;
+        }
+
+        .pagination {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            padding-top: 14px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .pagination .toolbar {
+            gap: 6px;
+        }
+
+        @media (max-width: 720px) {
+            .audit-row {
+                grid-template-columns: 12px minmax(0, 1fr);
+                gap: 10px;
+            }
+
+            .audit-time {
+                grid-column: 2;
+                grid-row: 1;
+                text-align: left;
+            }
+
+            .audit-marker {
+                grid-column: 1;
+                grid-row: 1 / span 2;
+            }
+
+            .audit-main {
+                grid-column: 2;
+            }
+
+            .audit-hash {
+                grid-column: 2;
+                justify-self: start;
+            }
+        }
+
+        #playerContainer video {
+            width: 100%;
+            max-height: 60vh;
         }
     </style>
 </head>
 <body>
-    <div class="header">
-        <h1>🎯 RK3568 边缘终端 OTA 管理平台</h1>
-        <div class="status">
-            <span id="connectionStatus">连接中...</span> |
-            <span id="deviceCount">设备: 0</span> |
-            <span id="serverTime"></span>
+    <section class="login-screen" id="loginShell">
+        <div class="login-panel">
+            <div class="login-brand">
+                <div class="brand-mark">RK</div>
+                <div>
+                    <h1>EdgeOps Console</h1>
+                    <p class="subtle">RK3568 远程运维</p>
+                </div>
+            </div>
+            <div class="field">
+                <label for="loginUsername">账号</label>
+                <input id="loginUsername" type="text" autocomplete="username" placeholder="admin">
+            </div>
+            <div class="field">
+                <label for="loginPassword">密钥</label>
+                <input id="loginPassword" type="password" autocomplete="current-password">
+            </div>
+            <button class="btn primary" id="loginButton" onclick="login()">进入控制台</button>
+        </div>
+        <div class="login-visual" aria-hidden="true">
+            <div class="preview-shell">
+                <div class="preview-head">
+                    <div>
+                        <strong>Fleet Rollout</strong>
+                        <span>RK3568 edge terminals</span>
+                    </div>
+                    <span class="pill ok">secure channel</span>
+                </div>
+                <div class="preview-body">
+                    <div class="preview-map">
+                        <span class="trace-line a"></span>
+                        <span class="trace-line b"></span>
+                        <span class="trace-line c"></span>
+                        <div class="hub"><strong>Control Plane</strong><span>signed command</span></div>
+                        <div class="edge-node a"><strong>rk3568-line-a</strong><span>30 fps · online</span></div>
+                        <div class="edge-node b"><strong>rk3568-line-b</strong><span>model staged</span></div>
+                        <div class="edge-node c"><strong>rk3568-line-c</strong><span>rollback ready</span></div>
+                    </div>
+                    <div class="stage-stack">
+                        <div class="stage"><span>OTA Gate</span><strong>health checked</strong><div class="bar"><i style="width: 82%"></i></div></div>
+                        <div class="stage"><span>Command Queue</span><strong>idempotent</strong><div class="bar"><i style="width: 58%"></i></div></div>
+                        <div class="stage"><span>Audit Chain</span><strong>tamper-evident</strong><div class="bar"><i style="width: 94%"></i></div></div>
+                    </div>
+                </div>
+                <div class="preview-foot">
+                    <div class="mini-metric"><span>Online</span><strong>18/20</strong></div>
+                    <div class="mini-metric"><span>Package</span><strong>42</strong></div>
+                    <div class="mini-metric"><span>Rollback</span><strong>armed</strong></div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="app locked" id="appShell">
+        <aside class="sidebar">
+            <div class="brand">
+                <div class="brand-mark">RK</div>
+                <div>
+                    <strong>EdgeOps</strong>
+                    <span id="sideUser">offline</span>
+                </div>
+            </div>
+            <nav class="nav">
+                <button class="active" data-section="fleet"><span class="nav-icon"></span>设备态势</button>
+                <button data-section="monitor"><span class="nav-icon"></span>实时监测</button>
+                <button data-section="rollout"><span class="nav-icon"></span>OTA 通道</button>
+                <button data-section="commands"><span class="nav-icon"></span>指令中心</button>
+                <button data-section="recordings"><span class="nav-icon"></span>事件录制</button>
+                <button data-section="audit"><span class="nav-icon"></span>审计轨迹</button>
+            </nav>
+            <div class="side-status">
+                <strong>Control Plane</strong>
+                <div><span>API</span><b id="sideApi">未知</b></div>
+                <div><span>MQTT</span><b id="sideMqtt">未知</b></div>
+                <div><span>刷新</span><b><span id="autoRefresh">30</span>s</b></div>
+            </div>
+        </aside>
+
+        <main class="main">
+            <header class="topbar">
+                <div class="page-title">
+                    <h2 id="pageTitle">设备态势</h2>
+                    <span id="serverTime"></span>
+                </div>
+                <div class="top-actions">
+                    <span class="pill neutral" id="connectionStatus">连接中</span>
+                    <span class="pill neutral" id="currentUser">未登录</span>
+                    <button class="btn light" onclick="refreshAll()">刷新</button>
+                    <button class="btn light" onclick="logout()">退出</button>
+                </div>
+            </header>
+
+            <div class="content">
+                <section class="section active" id="section-fleet">
+                    <div class="metric-grid">
+                        <div class="metric"><span>设备总数</span><strong id="totalDevices">0</strong><small id="deviceCount">0 online</small></div>
+                        <div class="metric"><span>在线设备</span><strong id="onlineDevices">0</strong><small>heartbeat retained</small></div>
+                        <div class="metric"><span>包仓库</span><strong id="packageCount">0</strong><small>model / config / app / label</small></div>
+                        <div class="metric"><span>生产就绪</span><strong id="prodReady">--</strong><small id="prodFindingCount">health gate</small></div>
+                    </div>
+
+                    <div class="workspace">
+                        <div class="panel">
+                            <div class="panel-head">
+                                <h3>设备队列</h3>
+                                <input class="search" id="deviceSearch" placeholder="筛选设备" oninput="renderDevices()">
+                            </div>
+                            <div class="device-list" id="deviceList"></div>
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-head">
+                                <h3 id="selectedDeviceTitle">设备详情</h3>
+                                <span class="pill neutral" id="selectedStatus">未选择</span>
+                            </div>
+                            <div class="panel-body">
+                                <div id="deviceOverview"></div>
+                                <div class="command-strip">
+                                    <button class="btn primary requires-control" onclick="sendSafeCommand('get_status')">状态刷新</button>
+                                    <button class="btn light requires-control" onclick="sendSafeCommand('collect_diagnostics')">诊断收集</button>
+                                    <button class="btn light requires-control" onclick="sendSafeCommand('config_get')">配置读取</button>
+                                    <button class="btn warn requires-control" onclick="openApproval('restart_service')">服务重启</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="section" id="section-monitor">
+                    <div class="monitor-kpis">
+                        <div class="monitor-kpi"><span>系统 CPU</span><strong id="monCpu">--</strong><small id="monCpuSub">App --</small></div>
+                        <div class="monitor-kpi"><span>内存</span><strong id="monMemory">--</strong><small id="monMemorySub">RSS --</small></div>
+                        <div class="monitor-kpi"><span>NPU / RGA</span><strong id="monNpu">--</strong><small id="monRga">RGA --</small></div>
+                        <div class="monitor-kpi"><span>输出帧率</span><strong id="monFps">--</strong><small id="monFrameAge">帧龄 --</small></div>
+                        <div class="monitor-kpi"><span>推理吞吐</span><strong id="monIfps">--</strong><small id="monModels">Person -- / PPE --</small></div>
+                        <div class="monitor-kpi"><span>SoC 温度</span><strong id="monTemp">--</strong><small id="monHealth">等待遥测</small></div>
+                    </div>
+
+                    <div class="telemetry-stack">
+                        <div class="panel">
+                            <div class="panel-head">
+                                <h3>六路运行矩阵</h3>
+                                <span class="pill neutral" id="telemetryFreshness">无数据</span>
+                            </div>
+                            <div class="telemetry-table-wrap">
+                                <table class="telemetry-table">
+                                    <thead><tr><th>视频源</th><th>状态</th><th>视频 FPS</th><th>推理 FPS</th><th>E2E 当前</th><th>E2E 平均</th><th>队列</th><th>丢帧</th><th>Person</th><th>PPE</th></tr></thead>
+                                    <tbody id="streamMetricsBody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-head"><h3>资源与时延趋势</h3><span class="pill neutral">15 min</span></div>
+                            <div class="chart-grid">
+                                <div class="chart-cell"><div class="chart-head"><strong>CPU / 内存</strong><span>percent</span></div><canvas class="chart-canvas" id="chartResource"></canvas></div>
+                                <div class="chart-cell"><div class="chart-head"><strong>NPU / RGA</strong><span>percent</span></div><canvas class="chart-canvas" id="chartAccelerator"></canvas></div>
+                                <div class="chart-cell"><div class="chart-head"><strong>推理吞吐</strong><span>fps</span></div><canvas class="chart-canvas" id="chartInference"></canvas></div>
+                                <div class="chart-cell"><div class="chart-head"><strong>端到端延迟</strong><span>ms</span></div><canvas class="chart-canvas" id="chartLatency"></canvas></div>
+                            </div>
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-head"><h3>调度器与链路</h3><span class="pill neutral" id="schedulerState">idle</span></div>
+                            <div class="scheduler-grid" id="schedulerMetrics"></div>
+                            <div class="telemetry-table-wrap">
+                                <table class="telemetry-table">
+                                    <thead><tr><th>阶段</th><th>当前</th><th>平均</th><th>最大</th><th>样本</th></tr></thead>
+                                    <tbody id="latencyMetricsBody"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="section" id="section-rollout">
+                    <div class="ota-action-grid">
+                        <div class="panel">
+                            <div class="panel-head"><h3>应用发布</h3><span class="pill neutral" id="appReleaseState">未查询</span></div>
+                            <div class="panel-body">
+                                <div class="form-grid">
+                                    <div class="field span-2"><label for="appPackageSelect">应用包</label><select id="appPackageSelect"></select></div>
+                                </div>
+                                <div class="command-strip">
+                                    <button class="btn primary requires-control" onclick="prepareAppUpgrade()">灰度到当前设备</button>
+                                    <button class="btn danger requires-control" onclick="openApproval('app_rollback')">回滚上一版本</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="panel">
+                            <div class="panel-head"><h3>发布状态</h3><button class="btn light requires-control" onclick="sendSafeCommand('app_get_version')">同步</button></div>
+                            <div class="panel-body"><div class="release-summary" id="releaseSummary"></div></div>
+                        </div>
+                    </div>
+                    <div class="panel">
+                        <div class="panel-head">
+                            <h3>版本通道</h3>
+                            <div class="toolbar">
+                                <button class="btn light" onclick="loadPackages()">同步仓库</button>
+                            </div>
+                        </div>
+                        <div class="panel-body">
+                            <div class="package-grid" id="packageChannels"></div>
+                        </div>
+                    </div>
+                    <div class="two-col">
+                        <div class="panel">
+                            <div class="panel-head"><h3>模型下发</h3></div>
+                            <div class="panel-body">
+                                <div class="form-grid">
+                                    <div class="field">
+                                        <label for="modelType">模型类型</label>
+                                        <select id="modelType">
+                                            <option value="coco">COCO / Person</option>
+                                            <option value="ppe">PPE</option>
+                                            <option value="fire">Specific</option>
+                                        </select>
+                                    </div>
+                                    <div class="field">
+                                        <label for="modelSelect">版本包</label>
+                                        <select id="modelSelect"></select>
+                                    </div>
+                                    <div class="field">
+                                        <label for="modelVersion">版本号</label>
+                                        <input id="modelVersion" placeholder="2026.07.31-r1">
+                                    </div>
+                                    <div class="field">
+                                        <label for="modelApplyMode">应用模式</label>
+                                        <select id="modelApplyMode">
+                                            <option value="restart">restart</option>
+                                            <option value="hot_swap" disabled>hot swap</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <button class="btn primary" onclick="prepareModelUpdate()">提交下发</button>
+                            </div>
+                        </div>
+                        <div class="panel">
+                            <div class="panel-head"><h3>配置下发</h3></div>
+                            <div class="panel-body">
+                                <div class="form-grid">
+                                    <div class="field">
+                                        <label for="configVersion">版本号</label>
+                                        <input id="configVersion" placeholder="cfg-20260731-01">
+                                    </div>
+                                    <div class="field">
+                                        <label for="configSha256">SHA256</label>
+                                        <input id="configSha256" placeholder="可选">
+                                    </div>
+                                    <div class="field span-2">
+                                        <label for="configContent">sensors.ini</label>
+                                        <textarea id="configContent"></textarea>
+                                    </div>
+                                </div>
+                                <button class="btn primary" onclick="prepareConfigUpdate()">提交下发</button>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="section" id="section-commands">
+                    <div class="command-layout">
+                        <div class="panel">
+                            <div class="panel-head"><h3>指令编排</h3><span class="pill neutral" id="commandDevice">未选择设备</span></div>
+                            <div class="panel-body">
+                                <div class="command-strip">
+                                    <button class="btn primary requires-control" onclick="sendSafeCommand('get_device_info')">设备信息</button>
+                                    <button class="btn light requires-control" onclick="sendSafeCommand('model_get_info')">模型信息</button>
+                                    <button class="btn light requires-control" onclick="sendSafeCommand('app_get_version')">应用版本</button>
+                                    <button class="btn light requires-control" onclick="sendSafeCommand('config_get')">配置摘要</button>
+                                    <button class="btn warn requires-control" onclick="openApproval('restart_service')">服务重启</button>
+                                    <button class="btn danger requires-control" onclick="openApproval('reboot_device')">设备重启</button>
+                                    <button class="btn danger requires-control" onclick="openApproval('model_rollback')">模型回滚</button>
+                                    <button class="btn danger requires-control" onclick="openApproval('config_rollback')">配置回滚</button>
+                                    <button class="btn danger requires-control" onclick="openApproval('app_rollback')">应用回滚</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="panel command-history-panel">
+                            <div class="panel-head">
+                                <h3>命令历史</h3>
+                                <button class="btn light" onclick="loadCommandHistory()">刷新</button>
+                            </div>
+                            <div class="panel-body">
+                                <div id="commandHistory" class="terminal-log"></div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="section" id="section-recordings">
+                    <div class="metric-grid">
+                        <div class="metric"><span>录制总数</span><strong id="recTotalCount">0</strong><small id="recTotalSize">0 B</small></div>
+                        <div class="metric"><span>设备数</span><strong id="recDeviceCount">0</strong><small>已上传设备</small></div>
+                        <div class="metric"><span>当前设备</span><strong id="recCurrentDeviceCount">0</strong><small>该设备录制</small></div>
+                        <div class="metric"><span>存储状态</span><strong id="recStorageStatus">--</strong><small id="recStorageInfo">待查询</small></div>
+                    </div>
+
+                    <div class="workspace">
+                        <div class="panel recording-list-panel">
+                            <div class="panel-head">
+                                <h3>录制列表</h3>
+                                <div class="toolbar">
+                                    <select id="recDeviceFilter" onchange="loadRecordings()">
+                                        <option value="">全部设备</option>
+                                    </select>
+                                    <input type="date" id="recDateFilter" onchange="loadRecordings()" style="width:140px">
+                                    <button class="btn light" onclick="loadRecordings()">刷新</button>
+                                </div>
+                            </div>
+                            <div class="panel-body">
+                                <div id="recordingList" class="recording-list"></div>
+                                <div id="recordingPagination" class="pagination"></div>
+                            </div>
+                        </div>
+
+                        <div class="panel">
+                            <div class="panel-head">
+                                <h3>录制详情</h3>
+                                <button class="btn light" onclick="closeRecordingDetail()">关闭</button>
+                            </div>
+                            <div class="panel-body">
+                                <div id="recordingDetail"></div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="section" id="section-audit">
+                    <div class="panel">
+                        <div class="panel-head">
+                            <h3>审计轨迹</h3>
+                            <div class="toolbar">
+                                <span class="audit-count" id="auditCount"></span>
+                                <button class="btn light" onclick="loadAudit()">刷新</button>
+                            </div>
+                        </div>
+                        <div class="panel-body">
+                            <div id="auditList" class="audit-list"></div>
+                        </div>
+                    </div>
+                </section>
+            </div>
+        </main>
+    </section>
+
+    <!-- 录制播放器弹窗 -->
+    <div class="drawer" id="recordingPlayerDrawer">
+        <div class="drawer-panel">
+            <div class="drawer-head">
+                <h3 id="playerTitle">录制播放</h3>
+                <button class="btn light" onclick="closePlayer()">关闭</button>
+            </div>
+            <div class="drawer-body" style="padding: 0;">
+                <div id="playerContainer" style="background:#000;min-height:360px;display:flex;align-items:center;justify-content:center;color:#fff;">
+                    <span id="playerPlaceholder">正在加载播放器...</span>
+                </div>
+                <div style="padding:16px;">
+                    <div id="playerInfo"></div>
+                </div>
+            </div>
         </div>
     </div>
 
-    <div class="container">
-        <!-- 统计栏 -->
-        <div class="card">
-            <div class="stats-bar">
-                <div class="stat-item">
-                    <div class="stat-value" id="totalDevices">0</div>
-                    <div class="stat-label">设备总数</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-value" id="onlineDevices" style="color: #4caf50;">0</div>
-                    <div class="stat-label">在线</div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-value" id="offlineDevices" style="color: #f44336;">0</div>
-                    <div class="stat-label">离线</div>
-                </div>
+    <div class="drawer" id="approvalDrawer">
+        <div class="drawer-panel">
+            <div class="drawer-head">
+                <h3 id="approvalTitle">操作确认</h3>
+                <button class="btn light" onclick="closeApproval()">关闭</button>
             </div>
-        </div>
-
-        <!-- 设备列表 -->
-        <div class="card">
-            <h2>📱 设备列表</h2>
-            <div class="refresh-info">自动刷新: <span id="autoRefresh">30</span>s</div>
-            <div id="deviceList" class="device-list">
-                <div class="empty-state">暂无设备连接</div>
-            </div>
-        </div>
-
-        <!-- OTA 包管理 -->
-        <div class="card">
-            <h2>📦 OTA 包管理</h2>
-            <div class="tabs">
-                <button class="tab active" data-tab="models">模型包</button>
-                <button class="tab" data-tab="configs">配置文件</button>
-                <button class="tab" data-tab="apps">应用包</button>
-            </div>
-            <div id="tab-models" class="tab-content active">
-                <div style="margin-bottom: 15px;">
-                    <input type="file" id="modelFile" accept=".rknn">
-                    <button class="btn btn-primary" onclick="uploadPackage('models')">上传模型</button>
+            <div class="drawer-body">
+                <div class="field">
+                    <label for="approvalDevice">设备</label>
+                    <input id="approvalDevice" disabled>
                 </div>
-                <div id="modelList"></div>
-            </div>
-            <div id="tab-configs" class="tab-content">
-                <div style="margin-bottom: 15px;">
-                    <input type="file" id="configFile" accept=".ini,.json">
-                    <button class="btn btn-primary" onclick="uploadPackage('configs')">上传配置</button>
+                <div class="field">
+                    <label for="approvalCommand">指令</label>
+                    <input id="approvalCommand" disabled>
                 </div>
-                <div id="configList"></div>
-            </div>
-            <div id="tab-apps" class="tab-content">
-                <div style="margin-bottom: 15px;">
-                    <input type="file" id="appFile" accept=".tar.gz,.bin">
-                    <button class="btn btn-primary" onclick="uploadPackage('apps')">上传应用</button>
+                <div class="field">
+                    <label for="approvalReason">原因</label>
+                    <textarea id="approvalReason"></textarea>
                 </div>
-                <div id="appList"></div>
+                <div class="field">
+                    <label for="approvalTicket">工单</label>
+                    <input id="approvalTicket" placeholder="可选">
+                </div>
+                <div id="approvalPayload"></div>
+            </div>
+            <div class="drawer-foot">
+                <button class="btn light" onclick="closeApproval()">取消</button>
+                <button class="btn danger" onclick="submitApproval()">下发</button>
             </div>
         </div>
     </div>
 
-    <!-- 设备详情 Modal -->
-    <div class="modal" id="deviceModal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3 id="modalDeviceName">设备详情</h3>
-                <button class="modal-close" onclick="closeModal()">&times;</button>
-            </div>
-            <div class="tabs">
-                <button class="tab active" data-tab="overview">概览</button>
-                <button class="tab" data-tab="commands">命令历史</button>
-                <button class="tab" data-tab="config">配置更新</button>
-                <button class="tab" data-tab="model">模型更新</button>
-                <button class="tab" data-tab="label">标签更新</button>
-            </div>
-
-            <!-- 概览 -->
-            <div id="tab-overview" class="tab-content active">
-                <div id="deviceOverview"></div>
-            </div>
-
-            <!-- 命令历史 -->
-            <div id="tab-commands" class="tab-content">
-                <div class="command-history" id="commandHistory">
-                    <div class="empty-state">暂无命令记录</div>
-                </div>
-            </div>
-
-            <!-- 配置更新 -->
-            <div id="tab-config" class="tab-content">
-                <div class="form-group">
-                    <label>配置文件 (sensors.ini)</label>
-                    <textarea id="configContent" placeholder="粘贴新的配置内容..."></textarea>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label>版本号</label>
-                        <input type="text" id="configVersion" placeholder="如: 1.0.1">
-                    </div>
-                    <div class="form-group">
-                        <label>SHA256 校验和</label>
-                        <input type="text" id="configSha256" placeholder="可选">
-                    </div>
-                </div>
-                <button class="btn btn-primary" onclick="sendConfigUpdate()">下发配置</button>
-            </div>
-
-            <!-- 模型更新 -->
-            <div id="tab-model" class="tab-content">
-                <div class="form-group">
-                    <label>模型类型</label>
-                    <select id="modelType">
-                        <option value="coco">COCO 目标检测</option>
-                        <option value="fire">火焰烟雾检测</option>
-                        <option value="ppe">安全帽检测</option>
-                    </select>
-                </div>
-                <div class="form-group">
-                    <label>选择模型文件</label>
-                    <select id="modelSelect"></select>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label>应用模式</label>
-                        <select id="modelApplyMode">
-                            <option value="hot_swap">热切换 (不中断推理)</option>
-                            <option value="restart">重启服务生效</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>版本号</label>
-                        <input type="text" id="modelVersion" placeholder="如: 2026.07.13">
-                    </div>
-                </div>
-                <button class="btn btn-primary" onclick="sendModelUpdate()">下发模型</button>
-            </div>
-
-            <!-- 标签更新 -->
-            <div id="tab-label" class="tab-content">
-                <div class="form-group">
-                    <label>模型类型</label>
-                    <select id="labelModelType" onchange="loadLabelPreview()">
-                        <option value="coco">COCO 目标检测</option>
-                        <option value="fire">火焰烟雾检测</option>
-                        <option value="ppe">安全帽检测</option>
-                    </select>
-                </div>
-                <div class="form-group">
-                    <label>标签内容 (每行一个)</label>
-                    <textarea id="labelContent" placeholder="person&#10;car&#10;bicycle"></textarea>
-                </div>
-                <button class="btn btn-primary" onclick="sendLabelUpdate()">下发标签</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- Toast -->
-    <div id="toast" class="toast" style="display: none;"></div>
+    <div id="toast" class="toast"></div>
 
     <script>
-        // 全局变量
-        let currentDeviceId = null;
-        let devices = [];
-        let packages = { models: [], configs: [], apps: [] };
-        let refreshTimer = 30;
-        let autoRefreshInterval;
-
-        // API 基础地址
         const API_BASE = '';
+        const PACKAGE_CHANNELS = [
+            {type: 'models', title: '模型', accept: '.rknn'},
+            {type: 'configs', title: '配置', accept: '.ini,.json'},
+            {type: 'apps', title: '应用', accept: '.tar,.tar.gz,.bin'},
+            {type: 'labels', title: '标签', accept: '.txt,.json'}
+        ];
+        const HIGH_RISK_COMMANDS = new Set([
+            'config_update',
+            'config_rollback',
+            'model_update',
+            'model_rollback',
+            'label_update',
+            'app_upgrade',
+            'app_rollback',
+            'restart_service',
+            'reboot_device',
+            'factory_reset'
+        ]);
 
-        // 初始化
-        document.addEventListener('DOMContentLoaded', function() {
-            loadDevices();
-            loadPackages();
-            setupTabs();
-            startAutoRefresh();
+        let authToken = localStorage.getItem('rk3568_cloud_token') || '';
+        let currentUser = JSON.parse(localStorage.getItem('rk3568_cloud_user') || 'null');
+        let devices = [];
+        let recordings = [];
+        let selectedRecording = null;
+        let packages = {models: [], configs: [], apps: [], labels: []};
+        let telemetryPoints = [];
+        let selectedDeviceId = localStorage.getItem('rk3568_selected_device') || '';
+        let refreshTimer = 30;
+        let autoRefreshInterval = null;
+        let telemetryRefreshInterval = null;
+        let pendingApproval = null;
+        let commandHistoryPollTimeout = null;
+        let playerRequestSeq = 0;
+        let recordingPage = 1;
+        const RECORDINGS_PAGE_SIZE = 8;
+
+        const rawFetch = window.fetch.bind(window);
+        window.fetch = function(resource, options = {}) {
+            const url = typeof resource === 'string' ? resource : resource.url;
+            const apiRequest = url.startsWith('/api') || url.startsWith(API_BASE + '/api');
+            if (apiRequest && !url.includes('/api/auth/login') && authToken) {
+                const headers = new Headers(options.headers || {});
+                headers.set('Authorization', `Bearer ${authToken}`);
+                options.headers = headers;
+            }
+            return rawFetch(resource, options);
+        };
+
+        document.addEventListener('DOMContentLoaded', () => {
+            setupNavigation();
+            setupLoginKeys();
+            renderPackageChannels();
             updateTime();
             setInterval(updateTime, 1000);
+            window.addEventListener('resize', () => requestAnimationFrame(drawTelemetryCharts));
+            boot();
         });
 
-        // 更新时钟
-        function updateTime() {
-            document.getElementById('serverTime').textContent = new Date().toLocaleString('zh-CN');
-        }
-
-        // 自动刷新
-        function startAutoRefresh() {
-            autoRefreshInterval = setInterval(() => {
-                refreshTimer--;
-                document.getElementById('autoRefresh').textContent = refreshTimer;
-                if (refreshTimer <= 0) {
-                    refreshTimer = 30;
-                    loadDevices();
-                }
-            }, 1000);
-        }
-
-        // Tab 切换
-        function setupTabs() {
-            document.querySelectorAll('.tab').forEach(tab => {
-                tab.addEventListener('click', function() {
-                    const tabId = this.dataset.tab;
-
-                    // 更新 tab 激活状态
-                    this.parentElement.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-                    this.classList.add('active');
-
-                    // 更新内容显示
-                    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-                    document.getElementById('tab-' + tabId).classList.add('active');
+        function setupNavigation() {
+            document.querySelectorAll('.nav button').forEach(button => {
+                button.addEventListener('click', () => {
+                    const section = button.dataset.section;
+                    if (commandHistoryPollTimeout) {
+                        clearTimeout(commandHistoryPollTimeout);
+                        commandHistoryPollTimeout = null;
+                    }
+                    document.querySelectorAll('.nav button').forEach(item => item.classList.remove('active'));
+                    document.querySelectorAll('.section').forEach(item => item.classList.remove('active'));
+                    button.classList.add('active');
+                    document.getElementById(`section-${section}`).classList.add('active');
+                    document.getElementById('pageTitle').textContent = button.textContent.trim();
+                    if (section === 'audit') loadAudit();
+                    if (section === 'commands') loadCommandHistory();
+                    if (section === 'monitor') loadTelemetry();
+                    if (section === 'recordings') {
+                        populateRecordingDeviceFilter();
+                        const dateInput = document.getElementById('recDateFilter');
+                        if (!dateInput.value) {
+                            dateInput.value = new Date().toISOString().split('T')[0];
+                        }
+                        loadRecordings();
+                    }
                 });
             });
         }
 
-        // Toast 提示
-        function showToast(message, type = 'success') {
-            const toast = document.getElementById('toast');
-            toast.textContent = message;
-            toast.className = 'toast ' + type;
-            toast.style.display = 'block';
-            setTimeout(() => toast.style.display = 'none', 3000);
+        function setupLoginKeys() {
+            ['loginUsername', 'loginPassword'].forEach(id => {
+                document.getElementById(id).addEventListener('keydown', event => {
+                    if (event.key === 'Enter') login();
+                });
+            });
         }
 
-        // 加载设备列表
+        async function boot() {
+            if (!authToken) {
+                showLogin();
+                return;
+            }
+            try {
+                const resp = await fetch(API_BASE + '/api/auth/me');
+                const data = await resp.json();
+                if (!data.success) throw new Error(data.error || 'auth failed');
+                currentUser = data.user;
+                localStorage.setItem('rk3568_cloud_user', JSON.stringify(currentUser));
+                showApp();
+                await refreshAll();
+                startAutoRefresh();
+            } catch (error) {
+                logout(false);
+            }
+        }
+
+        function showLogin() {
+            document.getElementById('loginShell').style.display = 'grid';
+            document.getElementById('appShell').classList.add('locked');
+            document.getElementById('connectionStatus').textContent = '未登录';
+        }
+
+        function showApp() {
+            document.getElementById('loginShell').style.display = 'none';
+            document.getElementById('appShell').classList.remove('locked');
+            document.getElementById('currentUser').textContent = `${currentUser.username} · ${currentUser.role}`;
+            document.getElementById('sideUser').textContent = `${currentUser.username} / ${currentUser.role}`;
+        }
+
+        async function login() {
+            const username = document.getElementById('loginUsername').value.trim();
+            const password = document.getElementById('loginPassword').value;
+            if (!username || !password) {
+                showToast('账号或密钥为空', 'error');
+                return;
+            }
+            const button = document.getElementById('loginButton');
+            button.disabled = true;
+            try {
+                const resp = await fetch(API_BASE + '/api/auth/login', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({username, password})
+                });
+                const data = await resp.json();
+                if (!data.success) {
+                    showToast(data.error || '登录失败', 'error');
+                    return;
+                }
+                authToken = data.token;
+                currentUser = data.user;
+                localStorage.setItem('rk3568_cloud_token', authToken);
+                localStorage.setItem('rk3568_cloud_user', JSON.stringify(currentUser));
+                showApp();
+                await refreshAll();
+                startAutoRefresh();
+            } catch (error) {
+                showToast('控制面不可达', 'error');
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        function logout(showMessage = true) {
+            authToken = '';
+            currentUser = null;
+            localStorage.removeItem('rk3568_cloud_token');
+            localStorage.removeItem('rk3568_cloud_user');
+            if (autoRefreshInterval) clearInterval(autoRefreshInterval);
+            if (telemetryRefreshInterval) clearInterval(telemetryRefreshInterval);
+            if (commandHistoryPollTimeout) clearTimeout(commandHistoryPollTimeout);
+            autoRefreshInterval = null;
+            telemetryRefreshInterval = null;
+            commandHistoryPollTimeout = null;
+            showLogin();
+            if (showMessage) showToast('已退出');
+        }
+
+        async function refreshAll() {
+            await Promise.allSettled([loadHealth(), loadDevices(), loadPackages(), loadCommandHistory()]);
+            renderSelectedDevice();
+            await loadTelemetry();
+        }
+
+        async function loadHealth() {
+            try {
+                const resp = await fetch(API_BASE + '/api/healthz');
+                const data = await resp.json();
+                const status = document.getElementById('connectionStatus');
+                status.textContent = data.production_ready ? '生产就绪' : '待加固';
+                status.className = `pill ${data.production_ready ? 'ok' : 'warn'}`;
+                document.getElementById('prodReady').textContent = data.production_ready ? 'YES' : 'NO';
+                document.getElementById('prodFindingCount').textContent = `${(data.findings || []).length} findings`;
+                document.getElementById('sideApi').textContent = 'online';
+                document.getElementById('sideMqtt').textContent = data.mqtt?.connected
+                    ? (data.mqtt?.tls ? 'tls linked' : 'linked')
+                    : 'offline';
+            } catch (error) {
+                document.getElementById('connectionStatus').textContent = 'API 断开';
+                document.getElementById('connectionStatus').className = 'pill danger';
+                document.getElementById('sideApi').textContent = 'offline';
+            }
+        }
+
         async function loadDevices() {
             try {
                 const resp = await fetch(API_BASE + '/api/devices');
+                if (resp.status === 401) {
+                    logout(false);
+                    return;
+                }
                 const data = await resp.json();
-                if (data.success) {
-                    devices = data.devices;
-                    renderDevices();
-                    updateStats();
+                devices = data.success ? data.devices : [];
+                if (!selectedDeviceId && devices.length) selectedDeviceId = devices[0].device_id;
+                if (selectedDeviceId && !devices.some(device => device.device_id === selectedDeviceId)) {
+                    selectedDeviceId = devices[0]?.device_id || '';
                 }
-            } catch (e) {
-                console.error('Failed to load devices:', e);
-                document.getElementById('connectionStatus').textContent = 'API 连接失败';
-                document.getElementById('connectionStatus').style.color = '#f44336';
+                renderDevices();
+                updateStats();
+                renderSelectedDevice();
+            } catch (error) {
+                devices = [];
+                renderDevices();
+                updateStats();
             }
         }
 
-        // 更新统计
-        function updateStats() {
-            const online = devices.filter(d => d.status === 'online').length;
-            const offline = devices.length - online;
-            document.getElementById('totalDevices').textContent = devices.length;
-            document.getElementById('onlineDevices').textContent = online;
-            document.getElementById('offlineDevices').textContent = offline;
-            document.getElementById('deviceCount').textContent = `设备: ${devices.length} | 在线: ${online}`;
-            document.getElementById('connectionStatus').textContent = '已连接';
-            document.getElementById('connectionStatus').style.color = '#fff';
-        }
-
-        // 渲染设备列表
-        function renderDevices() {
-            const container = document.getElementById('deviceList');
-
-            if (devices.length === 0) {
-                container.innerHTML = '<div class="empty-state">暂无设备连接</div>';
-                return;
-            }
-
-            container.innerHTML = devices.map(device => {
-                const status = device.status === 'online' ? '在线' : '离线';
-                const statusClass = device.status === 'online' ? 'online' : 'offline';
-                const lastSeen = device.last_seen ?
-                    new Date(device.last_seen * 1000).toLocaleString('zh-CN') : '未知';
-
-                let info = device.info || {};
-                let version = info.version || info.app_version || '未知';
-
-                return `
-                    <div class="device-card ${statusClass}" onclick="openDeviceModal('${device.device_id}')">
-                        <div class="device-name">${device.device_id}</div>
-                        <div class="device-info">
-                            <span>状态: ${status}</span>
-                            <span>版本: ${version}</span>
-                        </div>
-                        <div class="device-info">
-                            <span>最后在线: ${lastSeen}</span>
-                        </div>
-                        <div class="device-actions">
-                            <button class="btn btn-primary btn-sm" onclick="event.stopPropagation(); openDeviceModal('${device.device_id}')">管理</button>
-                            <button class="btn btn-warning btn-sm" onclick="event.stopPropagation(); sendRestart('${device.device_id}')">重启</button>
-                            <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); collectDiagnostics('${device.device_id}')">诊断</button>
-                        </div>
-                    </div>
-                `;
-            }).join('');
-        }
-
-        // 打开设备详情 Modal
-        async function openDeviceModal(deviceId) {
-            currentDeviceId = deviceId;
-            document.getElementById('deviceModal').classList.add('active');
-            document.getElementById('modalDeviceName').textContent = deviceId;
-
-            // 重置 tab
-            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-            document.querySelector('.tab[data-tab="overview"]').classList.add('active');
-            document.getElementById('tab-overview').classList.add('active');
-
-            // 加载设备详情
-            loadDeviceOverview(deviceId);
-            loadCommandHistory(deviceId);
-            loadModelSelect();
-        }
-
-        // 关闭 Modal
-        function closeModal() {
-            document.getElementById('deviceModal').classList.remove('active');
-            currentDeviceId = null;
-        }
-
-        // 加载设备概览
-        function loadDeviceOverview(deviceId) {
-            const device = devices.find(d => d.device_id === deviceId);
-            if (!device) return;
-
-            let html = '<div style="padding: 10px;">';
-
-            html += '<h4 style="margin-bottom: 15px;">基本信息</h4>';
-            html += '<table style="width: 100%; font-size: 14px;">';
-            html += `<tr><td style="padding: 8px; color: #666;">设备ID</td><td>${device.device_id}</td></tr>`;
-            html += `<tr><td style="padding: 8px; color: #666;">状态</td><td><span class="command-status ${device.status === 'online' ? 'success' : 'failed'}">${device.status === 'online' ? '在线' : '离线'}</span></td></tr>`;
-
-            let info = device.info || {};
-            html += `<tr><td style="padding: 8px; color: #666;">应用版本</td><td>${info.version || info.app_version || '未知'}</td></tr>`;
-            html += `<tr><td style="padding: 8px; color: #666;">固件版本</td><td>${info.fw_version || '未知'}</td></tr>`;
-
-            if (device.last_status) {
-                let status = device.last_status;
-                if (status.config_hash) {
-                    html += `<tr><td style="padding: 8px; color: #666;">配置哈希</td><td style="font-family: monospace; font-size: 12px;">${status.config_hash.substring(0, 16)}...</td></tr>`;
-                }
-                if (status.uptime_sec) {
-                    html += `<tr><td style="padding: 8px; color: #666;">运行时长</td><td>${formatUptime(status.uptime_sec)}</td></tr>`;
-                }
-            }
-
-            html += '</table>';
-
-            if (device.last_status && device.last_status.models) {
-                html += '<h4 style="margin: 20px 0 15px;">模型信息</h4>';
-                html += '<table style="width: 100%; font-size: 14px;">';
-                device.last_status.models.forEach(m => {
-                    html += `<tr><td style="padding: 8px; color: #666;">${m.name}</td><td>${m.version || '未知'}</td></tr>`;
-                });
-                html += '</table>';
-            }
-
-            html += '</div>';
-            document.getElementById('deviceOverview').innerHTML = html;
-        }
-
-        // 格式化运行时长
-        function formatUptime(seconds) {
-            const days = Math.floor(seconds / 86400);
-            const hours = Math.floor((seconds % 86400) / 3600);
-            const mins = Math.floor((seconds % 3600) / 60);
-            if (days > 0) return `${days}天 ${hours}小时`;
-            if (hours > 0) return `${hours}小时 ${mins}分钟`;
-            return `${mins}分钟`;
-        }
-
-        // 加载命令历史
-        async function loadCommandHistory(deviceId) {
-            try {
-                const resp = await fetch(API_BASE + `/api/devices/${deviceId}/commands`);
-                const data = await resp.json();
-                if (data.success && data.commands.length > 0) {
-                    const html = data.commands.reverse().map(cmd => {
-                        const time = new Date(cmd.timestamp).toLocaleString('zh-CN');
-                        const statusClass = cmd.status === 'sent' ? 'pending' :
-                                           cmd.response?.success ? 'success' : 'failed';
-                        const statusText = cmd.status === 'sent' ? '已发送' :
-                                          (cmd.response?.success ? '成功' : (cmd.response ? '失败' : '待处理'));
-                        return `
-                            <div class="command-item">
-                                <span class="command-type">${cmd.cmd_type}</span>
-                                <span class="command-status ${statusClass}">${statusText}</span>
-                                <div class="command-time">${time}</div>
-                                ${cmd.payload ? `<pre style="margin-top: 5px;">${JSON.stringify(cmd.payload, null, 2)}</pre>` : ''}
-                            </div>
-                        `;
-                    }).join('');
-                    document.getElementById('commandHistory').innerHTML = html;
-                } else {
-                    document.getElementById('commandHistory').innerHTML = '<div class="empty-state">暂无命令记录</div>';
-                }
-            } catch (e) {
-                document.getElementById('commandHistory').innerHTML = '<div class="empty-state">加载失败</div>';
-            }
-        }
-
-        // 加载模型选择列表
-        function loadModelSelect() {
-            const select = document.getElementById('modelSelect');
-            select.innerHTML = packages.models.map(p =>
-                `<option value="${p.filename}">${p.filename}</option>`
-            ).join('');
-        }
-
-        // 加载 OTA 包
         async function loadPackages() {
             try {
                 const resp = await fetch(API_BASE + '/api/packages');
                 const data = await resp.json();
-                if (data.success) {
-                    packages.models = data.packages.filter(p => p.type === 'model');
-                    packages.configs = data.packages.filter(p => p.type === 'config');
-                    packages.apps = data.packages.filter(p => p.type === 'app');
-                    renderPackageList('models');
-                    renderPackageList('configs');
-                    renderPackageList('apps');
-                }
-            } catch (e) {
-                console.error('Failed to load packages:', e);
+                const list = data.success ? data.packages : [];
+                packages.models = list.filter(item => item.type === 'model');
+                packages.configs = list.filter(item => item.type === 'config');
+                packages.apps = list.filter(item => item.type === 'app');
+                packages.labels = list.filter(item => item.type === 'label');
+                renderPackageChannels();
+                loadModelSelect();
+                loadAppSelect();
+                updateStats();
+            } catch (error) {
+                renderPackageChannels();
             }
         }
 
-        // 渲染包列表
-        function renderPackageList(type) {
-            const container = document.getElementById(type === 'configs' ? 'configList' : type + 'List');
-            const pkgs = packages[type];
+        function updateStats() {
+            const online = devices.filter(device => device.status === 'online').length;
+            const totalPackages = Object.values(packages).reduce((sum, list) => sum + list.length, 0);
+            document.getElementById('totalDevices').textContent = devices.length;
+            document.getElementById('onlineDevices').textContent = online;
+            document.getElementById('deviceCount').textContent = `${online} online`;
+            document.getElementById('packageCount').textContent = totalPackages;
+        }
 
-            if (pkgs.length === 0) {
-                container.innerHTML = '<div class="empty-state">暂无包文件</div>';
+        function renderDevices() {
+            const container = document.getElementById('deviceList');
+            const q = document.getElementById('deviceSearch')?.value?.trim().toLowerCase() || '';
+            const filtered = devices.filter(device => device.device_id.toLowerCase().includes(q));
+            if (!filtered.length) {
+                container.innerHTML = '<div class="empty-state">暂无设备</div>';
                 return;
             }
+            container.innerHTML = filtered.map(device => {
+                const info = device.info || {};
+                const version = info.version || info.app_version || info.fw_version || 'unknown';
+                const online = device.status === 'online';
+                const lastSeen = device.last_seen ? new Date(device.last_seen * 1000).toLocaleString('zh-CN') : 'never';
+                return `
+                    <button class="device-row ${device.device_id === selectedDeviceId ? 'selected' : ''}" data-device-id="${escapeHtml(device.device_id)}">
+                        <span>
+                            <strong>${escapeHtml(device.device_id)}</strong>
+                            <span>${escapeHtml(version)} · ${escapeHtml(lastSeen)}</span>
+                        </span>
+                        <span class="pill ${online ? 'ok' : 'danger'}">${online ? 'online' : 'offline'}</span>
+                    </button>
+                `;
+            }).join('');
+            container.querySelectorAll('.device-row').forEach(row => {
+                row.addEventListener('click', () => {
+                    selectedDeviceId = row.dataset.deviceId;
+                    localStorage.setItem('rk3568_selected_device', selectedDeviceId);
+                    renderDevices();
+                    renderSelectedDevice();
+                    loadCommandHistory();
+                    loadTelemetry();
+                });
+            });
+        }
 
-            container.innerHTML = pkgs.map(p => `
-                <div style="padding: 10px; background: #f8f9fa; margin-bottom: 10px; border-radius: 5px;">
-                    <div style="font-weight: 600;">${p.filename}</div>
-                    <div style="font-size: 12px; color: #666; margin-top: 5px;">
-                        大小: ${formatFileSize(p.size)} | SHA256: ${p.sha256.substring(0, 16)}...
+        function renderSelectedDevice() {
+            const device = getSelectedDevice();
+            document.getElementById('commandDevice').textContent = device ? device.device_id : '未选择设备';
+            if (!device) {
+                document.getElementById('selectedDeviceTitle').textContent = '设备详情';
+                document.getElementById('selectedStatus').textContent = '未选择';
+                document.getElementById('selectedStatus').className = 'pill neutral';
+                document.getElementById('deviceOverview').innerHTML = '<div class="empty-state">暂无设备</div>';
+                updateControlAvailability(false);
+                return;
+            }
+            const info = device.info || {};
+            const status = device.last_status || {};
+            const telemetry = device.last_telemetry || {};
+            const uptimeSeconds = status.uptime_sec
+                || (status.uptime_ms ? Math.floor(status.uptime_ms / 1000) : 0)
+                || telemetry.uptime_sec
+                || (telemetry.uptime_ms ? Math.floor(telemetry.uptime_ms / 1000) : 0);
+            const telemetryOnly = isTelemetryOnlyDevice(device);
+            const online = device.status === 'online';
+            document.getElementById('selectedDeviceTitle').textContent = device.device_id;
+            document.getElementById('selectedStatus').textContent = online ? 'online' : 'offline';
+            document.getElementById('selectedStatus').className = `pill ${online ? 'ok' : 'danger'}`;
+            document.getElementById('deviceOverview').innerHTML = `
+                <div class="detail-grid">
+                    <div class="fact"><span>应用版本</span><strong>${escapeHtml(info.version || info.app_version || 'unknown')}</strong></div>
+                    <div class="fact"><span>固件版本</span><strong>${escapeHtml(info.fw_version || 'unknown')}</strong></div>
+                    <div class="fact"><span>运行时长</span><strong>${uptimeSeconds ? formatUptime(uptimeSeconds) : 'unknown'}</strong></div>
+                    <div class="fact"><span>配置哈希</span><strong>${escapeHtml(shortHash(status.config_hash))}</strong></div>
+                    <div class="fact"><span>站点</span><strong>${escapeHtml(info.site_id || 'unknown')}</strong></div>
+                    <div class="fact"><span>最后心跳</span><strong>${device.last_seen ? new Date(device.last_seen * 1000).toLocaleString('zh-CN') : 'never'}</strong></div>
+                    <div class="fact"><span>控制通道</span><strong>${telemetryOnly ? '遥测接入' : '远程代理'}</strong></div>
+                </div>
+            `;
+            updateControlAvailability(!telemetryOnly);
+            renderReleaseState(device);
+        }
+
+        function renderReleaseState(device) {
+            const ota = device?.last_status?.ota || {};
+            const state = ota.status || 'bootstrap';
+            const badge = document.getElementById('appReleaseState');
+            if (badge) {
+                badge.textContent = state;
+                badge.className = `pill ${state === 'healthy' ? 'ok' : state === 'rolled_back' ? 'warn' : 'neutral'}`;
+            }
+            const summary = document.getElementById('releaseSummary');
+            if (!summary) return;
+            summary.innerHTML = `
+                <div class="fact"><span>当前版本</span><strong>${escapeHtml(ota.current_version || device?.info?.app_version || 'bootstrap')}</strong></div>
+                <div class="fact"><span>运行状态</span><strong>${escapeHtml(state)}</strong></div>
+                <div class="fact"><span>当前发布</span><strong>${escapeHtml(releaseName(ota.current_release))}</strong></div>
+                <div class="fact"><span>回滚点</span><strong>${escapeHtml(releaseName(ota.previous_release))}</strong></div>
+            `;
+        }
+
+        function renderPackageChannels() {
+            const container = document.getElementById('packageChannels');
+            if (!container) return;
+            container.innerHTML = PACKAGE_CHANNELS.map(channel => `
+                <div class="package-channel">
+                    <h4>${channel.title}</h4>
+                    <div class="field">
+                        <label for="version-${channel.type}">版本号</label>
+                        <input id="version-${channel.type}" placeholder="2026.07.31-r1">
                     </div>
+                    <label class="file-input">
+                        <input type="file" id="file-${channel.type}" accept="${channel.accept}" onchange="stageFileName('${channel.type}')">
+                        <span id="label-${channel.type}">选择版本包</span>
+                    </label>
+                    <button class="btn primary" onclick="uploadPackage('${channel.type}')">入库</button>
+                    <div class="package-list" id="list-${channel.type}"></div>
+                </div>
+            `).join('');
+            PACKAGE_CHANNELS.forEach(channel => renderPackageList(channel.type));
+        }
+
+        function renderPackageList(type) {
+            const container = document.getElementById(`list-${type}`);
+            if (!container) return;
+            const list = packages[type] || [];
+            if (!list.length) {
+                container.innerHTML = '<div class="empty-state">空通道</div>';
+                return;
+            }
+            container.innerHTML = list.map(item => `
+                <div class="package-item">
+                    <strong>${escapeHtml(item.filename)} <span class="pill ${item.signed ? 'ok' : 'danger'}">${item.signed ? 'signed' : 'unsigned'}</span></strong>
+                    <span>${escapeHtml(item.version || 'unknown')} · ${formatFileSize(item.size)} · ${escapeHtml(shortHash(item.sha256))}</span>
                 </div>
             `).join('');
         }
 
-        // 格式化文件大小
-        function formatFileSize(bytes) {
-            if (bytes < 1024) return bytes + ' B';
-            if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-            return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+        function stageFileName(type) {
+            const input = document.getElementById(`file-${type}`);
+            const label = document.getElementById(`label-${type}`);
+            label.textContent = input.files[0]?.name || '选择版本包';
         }
 
-        // 上传包
         async function uploadPackage(type) {
-            const inputId = type === 'models' ? 'modelFile' :
-                           type === 'configs' ? 'configFile' : 'appFile';
-            const input = document.getElementById(inputId);
+            const input = document.getElementById(`file-${type}`);
             const file = input.files[0];
             if (!file) {
-                showToast('请选择文件', 'error');
+                showToast('未选择版本包', 'error');
                 return;
             }
-
             try {
-                const resp = await fetch(API_BASE + `/api/packages/${type}/${file.name}`, {
+                const version = document.getElementById(`version-${type}`).value.trim() || file.name.replace(/\.[^.]+$/, '');
+                const formats = {apps: 'rk3568-app-v1', models: 'rknn-v1', configs: 'rk3568-config-v1', labels: 'rk3568-label-v1'};
+                const resp = await fetch(API_BASE + `/api/packages/${type}/${encodeURIComponent(file.name)}`, {
                     method: 'POST',
+                    headers: {
+                        'X-Package-Version': version,
+                        'X-Target-Platform': 'rk3568-aarch64',
+                        'X-Package-Format': formats[type]
+                    },
                     body: file
                 });
                 const data = await resp.json();
-                if (data.success) {
-                    showToast('上传成功');
-                    loadPackages();
-                    loadModelSelect();
-                    input.value = '';
-                } else {
-                    showToast('上传失败: ' + data.error, 'error');
+                if (!data.success) {
+                    showToast(data.error || '入库失败', 'error');
+                    return;
                 }
-            } catch (e) {
-                showToast('上传失败', 'error');
+                input.value = '';
+                stageFileName(type);
+                await loadPackages();
+                showToast('版本包已入库');
+            } catch (error) {
+                showToast('入库失败', 'error');
             }
         }
 
-        // 发送命令
-        async function sendCommand(deviceId, cmdType, payload = {}) {
-            try {
-                const resp = await fetch(API_BASE + `/api/devices/${deviceId}/commands`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ cmd_type: cmdType, payload })
-                });
-                const data = await resp.json();
-                if (data.success) {
-                    showToast(`命令已发送: ${cmdType}`);
-                    loadCommandHistory(deviceId);
-                    loadDevices();
-                } else {
-                    showToast('发送失败: ' + data.error, 'error');
-                }
-            } catch (e) {
-                showToast('发送失败', 'error');
-            }
+        function loadModelSelect() {
+            const select = document.getElementById('modelSelect');
+            if (!select) return;
+            select.innerHTML = packages.models.map(item =>
+                `<option value="${escapeHtml(item.filename)}">${escapeHtml(item.filename)}</option>`
+            ).join('');
         }
 
-        // 发送配置更新
-        async function sendConfigUpdate() {
-            if (!currentDeviceId) return;
-            const content = document.getElementById('configContent').value;
-            const version = document.getElementById('configVersion').value;
-            const sha256 = document.getElementById('configSha256').value;
+        function loadAppSelect() {
+            const select = document.getElementById('appPackageSelect');
+            if (!select) return;
+            const signedApps = packages.apps.filter(item => item.signed);
+            select.innerHTML = signedApps.map(item =>
+                `<option value="${escapeHtml(item.filename)}">${escapeHtml(item.version || item.filename)} · ${escapeHtml(item.filename)}</option>`
+            ).join('');
+            renderReleaseState(getSelectedDevice());
+        }
 
-            if (!content) {
-                showToast('请输入配置内容', 'error');
+        function prepareAppUpgrade() {
+            const filename = document.getElementById('appPackageSelect').value;
+            if (!filename) {
+                showToast('没有可发布的已签名应用包', 'error');
                 return;
             }
+            openApproval('app_upgrade', {filename});
+        }
 
-            await sendCommand(currentDeviceId, 'config_update', {
+        function prepareModelUpdate() {
+            const filename = document.getElementById('modelSelect').value;
+            if (!filename) {
+                showToast('模型通道为空', 'error');
+                return;
+            }
+            openApproval('model_update', {
+                model_type: document.getElementById('modelType').value,
+                filename,
+                apply_mode: document.getElementById('modelApplyMode').value,
+                manifest: {version: document.getElementById('modelVersion').value}
+            });
+        }
+
+        function prepareConfigUpdate() {
+            const content = document.getElementById('configContent').value;
+            if (!content.trim()) {
+                showToast('配置内容为空', 'error');
+                return;
+            }
+            openApproval('config_update', {
                 content,
-                version,
-                sha256,
+                version: document.getElementById('configVersion').value,
+                sha256: document.getElementById('configSha256').value,
                 apply_mode: 'restart'
             });
         }
 
-        // 发送模型更新
-        async function sendModelUpdate() {
-            if (!currentDeviceId) return;
-            const modelType = document.getElementById('modelType').value;
-            const filename = document.getElementById('modelSelect').value;
-            const applyMode = document.getElementById('modelApplyMode').value;
-            const version = document.getElementById('modelVersion').value;
-
-            if (!filename) {
-                showToast('请先上传模型文件', 'error');
+        async function loadTelemetry() {
+            const device = getSelectedDevice();
+            if (!device) {
+                telemetryPoints = [];
+                renderTelemetry();
                 return;
             }
+            try {
+                const resp = await fetch(API_BASE + `/api/devices/${encodeURIComponent(device.device_id)}/telemetry?window=900&limit=450`);
+                const data = await resp.json();
+                telemetryPoints = data.success ? data.points : [];
+            } catch (error) {
+                telemetryPoints = [];
+            }
+            renderTelemetry();
+        }
 
-            await sendCommand(currentDeviceId, 'model_update', {
-                model_type: modelType,
-                filename,
-                url: `/api/packages/models/${filename}`,
-                apply_mode: applyMode,
-                manifest: { version }
+        function renderTelemetry() {
+            const device = getSelectedDevice();
+            const latest = telemetryPoints[telemetryPoints.length - 1] || device?.last_telemetry || {};
+            const hasMetrics = latest && Object.keys(latest).length > 0;
+            const value = (key, fallback = 0) => metricNumber(latest, key, fallback);
+            document.getElementById('monCpu').textContent = hasMetrics ? `${value('cpu_usage_percent').toFixed(1)}%` : '--';
+            document.getElementById('monCpuSub').textContent = `App ${value('app_cpu_percent').toFixed(1)}%`;
+            document.getElementById('monMemory').textContent = hasMetrics ? `${value('memory_usage_percent').toFixed(1)}%` : '--';
+            document.getElementById('monMemorySub').textContent = `RSS ${(value('process_rss_kb') / 1024).toFixed(0)} MiB · DMA ${value('dmabuf_total_mib').toFixed(0)} MiB`;
+            document.getElementById('monNpu').textContent = hasMetrics ? `${value('npu_load_percent').toFixed(1)}%` : '--';
+            document.getElementById('monRga').textContent = `RGA ${value('rga_load_percent').toFixed(1)}%`;
+            document.getElementById('monFps').textContent = hasMetrics ? `${value('mosaic_sent_fps').toFixed(1)} fps` : '--';
+            document.getElementById('monFrameAge').textContent = `帧龄 ${value('mosaic_frame_age_ms').toFixed(0)} ms`;
+            document.getElementById('monIfps').textContent = hasMetrics ? `${value('npu_total_fps').toFixed(1)} fps` : '--';
+            document.getElementById('monModels').textContent = `Person ${value('person_fps').toFixed(1)} / PPE ${value('ppe_fps').toFixed(1)}`;
+            const temperature = value('soc_temperature_c', value('cpu_temperature_c', value('npu_temperature_c')));
+            document.getElementById('monTemp').textContent = hasMetrics ? `${temperature.toFixed(1)}°C` : '--';
+            document.getElementById('monHealth').textContent = latest.health_message || latest.health_level || '等待遥测';
+
+            const reportedAt = Number(latest.reported_at_ms || latest.received_at_ms || 0);
+            const ageSeconds = reportedAt ? Math.max(0, Math.floor((Date.now() - reportedAt) / 1000)) : -1;
+            const freshness = document.getElementById('telemetryFreshness');
+            freshness.textContent = ageSeconds >= 0 ? `${ageSeconds}s` : '无数据';
+            freshness.className = `pill ${ageSeconds >= 0 && ageSeconds <= 10 ? 'ok' : ageSeconds <= 60 ? 'warn' : 'danger'}`;
+
+            const streamRows = [];
+            for (let index = 1; index <= 6; index += 1) {
+                const status = latest[`stream_${index}_status`] || 'offline';
+                streamRows.push(`
+                    <tr>
+                        <td>${index === 6 ? 'IMX415' : `Camera${index}`}</td>
+                        <td><span class="pill ${status === 'online' ? 'ok' : 'danger'}">${escapeHtml(status)}</span></td>
+                        <td>${value(`stream_${index}_fps`).toFixed(1)}</td>
+                        <td>${value(`stream_${index}_infer_fps`).toFixed(1)}</td>
+                        <td>${value(`stream_${index}_e2e_ms`).toFixed(1)} ms</td>
+                        <td>${value(`stream_${index}_e2e_avg_ms`).toFixed(1)} ms</td>
+                        <td>${value(`stream_${index}_queue`).toFixed(0)}</td>
+                        <td>${value(`stream_${index}_dropped`).toFixed(0)}</td>
+                        <td>${value(`stream_${index}_person`).toFixed(0)}</td>
+                        <td>${value(`stream_${index}_ppe`).toFixed(0)}</td>
+                    </tr>
+                `);
+            }
+            document.getElementById('streamMetricsBody').innerHTML = streamRows.join('');
+
+            const scheduler = latest.scheduler || {};
+            const schedulerValues = [
+                ['队列深度', `${value('scheduler_depth', metricNumber(scheduler, 'depth'))} / ${value('scheduler_capacity', metricNumber(scheduler, 'capacity'))}`],
+                ['利用率', `${value('scheduler_utilization', metricNumber(scheduler, 'utilization_percent')).toFixed(1)}%`],
+                ['接收 / 执行', `${value('scheduler_accepted', metricNumber(scheduler, 'accepted')).toFixed(0)} / ${value('scheduler_taken', metricNumber(scheduler, 'taken')).toFixed(0)}`],
+                ['过期 / 替换', `${value('scheduler_expired', metricNumber(scheduler, 'expired')).toFixed(0)} / ${value('scheduler_replaced', metricNumber(scheduler, 'replaced')).toFixed(0)}`],
+                ['结果存储', `${value('result_store_current').toFixed(0)} / ${value('result_store_capacity').toFixed(0)}`]
+            ];
+            document.getElementById('schedulerMetrics').innerHTML = schedulerValues.map(item =>
+                `<div class="scheduler-cell"><span>${item[0]}</span><strong>${item[1]}</strong></div>`
+            ).join('');
+            const utilization = value('scheduler_utilization', metricNumber(scheduler, 'utilization_percent'));
+            const schedulerState = document.getElementById('schedulerState');
+            schedulerState.textContent = utilization >= 90 ? 'saturated' : utilization >= 60 ? 'busy' : 'normal';
+            schedulerState.className = `pill ${utilization >= 90 ? 'danger' : utilization >= 60 ? 'warn' : 'ok'}`;
+
+            const stages = [
+                ['源端编码 T1-T0', 'source_enc'],
+                ['网络与解码 T2-T0/T1', 'net_dec'],
+                ['解码到选帧 T3-T2', 'dec_to_select'],
+                ['采集到选帧 T3-T0', 'capture_to_select'],
+                ['选帧到渲染 T4-T3', 'select_to_render'],
+                ['端到端 E2E', 'total_e2e']
+            ];
+            document.getElementById('latencyMetricsBody').innerHTML = stages.map(([label, key]) => `
+                <tr><td>${label}</td><td>${value(`${key}_last_ms`).toFixed(1)} ms</td><td>${value(`${key}_avg_ms`).toFixed(1)} ms</td><td>${value(`${key}_max_ms`).toFixed(1)} ms</td><td>${value(`${key}_count`).toFixed(0)}</td></tr>
+            `).join('');
+
+            requestAnimationFrame(drawTelemetryCharts);
+        }
+
+        function drawTelemetryCharts() {
+            drawLineChart('chartResource', [
+                {label: 'CPU', color: '#0f8b8d', key: 'cpu_usage_percent'},
+                {label: 'Memory', color: '#137a4c', key: 'memory_usage_percent'}
+            ], 100);
+            drawLineChart('chartAccelerator', [
+                {label: 'NPU', color: '#355ec9', key: 'npu_load_percent'},
+                {label: 'RGA', color: '#d4516f', key: 'rga_load_percent'}
+            ], 100);
+            drawLineChart('chartInference', [
+                {label: 'Person', color: '#0f8b8d', key: 'person_fps'},
+                {label: 'PPE', color: '#d27a00', key: 'ppe_fps'},
+                {label: 'Total', color: '#355ec9', key: 'npu_total_fps'}
+            ]);
+            drawLineChart('chartLatency', [
+                {label: 'E2E', color: '#d4516f', key: 'total_e2e_avg_ms'},
+                {label: 'Frame age', color: '#355ec9', key: 'mosaic_frame_age_ms'}
+            ]);
+        }
+
+        function drawLineChart(canvasId, series, fixedMax = 0) {
+            const canvas = document.getElementById(canvasId);
+            if (!canvas || canvas.clientWidth < 40) return;
+            const ratio = window.devicePixelRatio || 1;
+            const width = canvas.clientWidth;
+            const height = canvas.clientHeight;
+            canvas.width = Math.floor(width * ratio);
+            canvas.height = Math.floor(height * ratio);
+            const ctx = canvas.getContext('2d');
+            ctx.scale(ratio, ratio);
+            ctx.clearRect(0, 0, width, height);
+            const left = 38, right = 12, top = 24, bottom = 24;
+            const plotWidth = width - left - right;
+            const plotHeight = height - top - bottom;
+            let maximum = fixedMax;
+            if (!maximum) {
+                telemetryPoints.forEach(point => series.forEach(item => {
+                    maximum = Math.max(maximum, metricNumber(point, item.key));
+                }));
+                maximum = Math.max(1, maximum * 1.15);
+            }
+            ctx.strokeStyle = '#e5e9ef';
+            ctx.fillStyle = '#758195';
+            ctx.font = '10px sans-serif';
+            ctx.lineWidth = 1;
+            for (let line = 0; line <= 4; line += 1) {
+                const y = top + plotHeight * line / 4;
+                ctx.beginPath();
+                ctx.moveTo(left, y);
+                ctx.lineTo(width - right, y);
+                ctx.stroke();
+                const label = (maximum * (1 - line / 4)).toFixed(maximum > 20 ? 0 : 1);
+                ctx.fillText(label, 3, y + 3);
+            }
+            series.forEach((item, index) => {
+                ctx.fillStyle = item.color;
+                ctx.fillRect(left + index * 88, 4, 12, 3);
+                ctx.fillStyle = '#526174';
+                ctx.fillText(item.label, left + 17 + index * 88, 10);
+                ctx.strokeStyle = item.color;
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                telemetryPoints.forEach((point, pointIndex) => {
+                    const x = left + (telemetryPoints.length <= 1 ? 0 : pointIndex * plotWidth / (telemetryPoints.length - 1));
+                    const y = top + plotHeight * (1 - Math.min(maximum, Math.max(0, metricNumber(point, item.key))) / maximum);
+                    if (pointIndex === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                });
+                ctx.stroke();
+            });
+            ctx.fillStyle = '#758195';
+            ctx.fillText('15m', left, height - 6);
+            ctx.fillText('now', width - right - 20, height - 6);
+        }
+
+        function metricNumber(object, key, fallback = 0) {
+            const raw = object?.[key];
+            const number = Number(raw);
+            return Number.isFinite(number) ? number : Number(fallback) || 0;
+        }
+
+        async function sendSafeCommand(cmdType, payload = {}) {
+            const device = getSelectedDevice();
+            if (!device) {
+                showToast('未选择设备', 'error');
+                return;
+            }
+            if (isTelemetryOnlyDevice(device)) {
+                showToast('当前设备只有遥测接入，远程控制代理未启用', 'error');
+                return;
+            }
+            await sendCommand(device.device_id, cmdType, payload);
+        }
+
+        function openApproval(cmdType, payload = {}) {
+            const device = getSelectedDevice();
+            if (!device) {
+                showToast('未选择设备', 'error');
+                return;
+            }
+            if (isTelemetryOnlyDevice(device)) {
+                showToast('当前设备只有遥测接入，远程控制代理未启用', 'error');
+                return;
+            }
+            pendingApproval = {deviceId: device.device_id, cmdType, payload};
+            document.getElementById('approvalTitle').textContent = commandLabel(cmdType);
+            document.getElementById('approvalDevice').value = device.device_id;
+            document.getElementById('approvalCommand').value = cmdType;
+            document.getElementById('approvalReason').value = '';
+            document.getElementById('approvalTicket').value = '';
+            document.getElementById('approvalPayload').innerHTML = cmdType === 'model_rollback'
+                ? `
+                    <div class="field">
+                        <label for="rollbackModelType">模型类型</label>
+                        <select id="rollbackModelType">
+                            <option value="coco">COCO / Person</option>
+                            <option value="ppe">PPE</option>
+                            <option value="fire">Specific</option>
+                        </select>
+                    </div>
+                `
+                : (payload && Object.keys(payload).length
+                    ? `<pre>${escapeHtml(JSON.stringify(payload, null, 2))}</pre>`
+                    : '');
+            document.getElementById('approvalDrawer').classList.add('active');
+        }
+
+        function closeApproval() {
+            pendingApproval = null;
+            document.getElementById('approvalDrawer').classList.remove('active');
+        }
+
+        async function submitApproval() {
+            if (!pendingApproval) return;
+            const reason = document.getElementById('approvalReason').value.trim();
+            if (reason.length < 8) {
+                showToast('原因不少于 8 个字符', 'error');
+                return;
+            }
+            const ticket = document.getElementById('approvalTicket').value.trim();
+            const payload = {...pendingApproval.payload, reason, ticket_id: ticket};
+            if (pendingApproval.cmdType === 'model_rollback') {
+                payload.model_type = document.getElementById('rollbackModelType')?.value || '';
+                if (!payload.model_type) {
+                    showToast('请选择模型类型', 'error');
+                    return;
+                }
+            }
+            await sendCommand(pendingApproval.deviceId, pendingApproval.cmdType, payload);
+            closeApproval();
+        }
+
+        async function sendCommand(deviceId, cmdType, payload = {}) {
+            try {
+                const headers = new Headers({'Content-Type': 'application/json'});
+                if (HIGH_RISK_COMMANDS.has(cmdType)) {
+                    headers.set('X-Confirm-Command', `${cmdType}:${deviceId}`);
+                    headers.set('Idempotency-Key', newIdempotencyKey());
+                }
+                const resp = await fetch(API_BASE + `/api/devices/${encodeURIComponent(deviceId)}/commands`, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({cmd_type: cmdType, payload})
+                });
+                const data = await resp.json();
+                if (!data.success) {
+                    showToast(data.error || '下发失败', 'error');
+                    await loadCommandHistory();
+                    return;
+                }
+                showToast(`${commandLabel(cmdType)} 已提交，等待设备回执`);
+                await Promise.allSettled([loadDevices(), loadCommandHistory()]);
+            } catch (error) {
+                showToast('下发失败', 'error');
+            }
+        }
+
+        function normalizeCommandState(command) {
+            const nowMs = Date.now();
+            const expiresAt = Number(command.expires_at || 0);
+            const progress = command.progress || {};
+            const response = command.response || command.result || null;
+            const progressStatus = String(progress.status || '').trim();
+            const percent = Math.max(0, Math.min(100, Number(progress.percent || 0)));
+
+            if (response && response.success === true && command.cmd_type === 'reboot_device') {
+                return {label: '重启已触发', className: 'warn', phase: 'triggered', detail: '设备已接受重启请求，需等待设备重新上线确认'};
+            }
+            if (response && response.success === true) {
+                return {label: '执行成功', className: 'ok', phase: 'done', detail: response.message || 'command completed'};
+            }
+            if (response && response.success === false) {
+                return {label: '执行失败', className: 'danger', phase: 'failed', detail: response.message || response.error_code || 'device returned failure'};
+            }
+            if (response) {
+                return {label: '已回报，待判定', className: 'neutral', phase: 'reported', detail: '设备已返回结果，但缺少明确 success 字段'};
+            }
+            if (progressStatus || percent > 0) {
+                return {label: '执行中', className: 'warn', phase: 'running', detail: progressStatus || `progress ${percent}%`};
+            }
+            if (expiresAt && expiresAt < nowMs) {
+                return {label: '等待超时', className: 'danger', phase: 'timeout', detail: '未收到设备执行回执'};
+            }
+            if (command.status === 'send_failed' || command.status === 'failed') {
+                return {label: '发送失败', className: 'danger', phase: 'send_failed', detail: command.error || 'MQTT publish failed'};
+            }
+            if (command.status === 'dispatching') {
+                return {label: '提交中', className: 'warn', phase: 'dispatching', detail: '正在提交到 MQTT broker'};
+            }
+            if (command.status === 'sent') {
+                return {label: '已发布，待回执', className: 'neutral', phase: 'sent', detail: 'MQTT 已发布，尚未收到设备执行回执'};
+            }
+            return {label: command.status || '待确认', className: 'neutral', phase: 'unknown', detail: '状态未知，需查看审计或设备端日志'};
+        }
+
+        function commandResultSummary(command) {
+            const response = command.response || command.result;
+            const result = response?.result;
+            if (result === undefined || result === null) return '';
+
+            const fields = commandResultFields(command.cmd_type, result);
+            if (fields.length) return fields.slice(0, 6).join(' · ');
+            return compactCommandResult(result);
+        }
+
+        function commandStateMessage(command, state, resultSummary) {
+            const detail = String(state.detail || command.response?.message || '').trim();
+            if (state.phase === 'done' && detail === 'command completed') {
+                return resultSummary ? '设备已完成，关键结果如下' : '设备已完成';
+            }
+            return detail;
+        }
+
+        function commandResultFields(cmdType, result) {
+            if (!result || typeof result !== 'object' || Array.isArray(result)) {
+                return result === '' ? [] : [`结果: ${compactCommandValue(result)}`];
+            }
+
+            const fields = [];
+            const add = (label, value, formatter = compactCommandValue) => {
+                if (value === undefined || value === null || value === '') return;
+                const formatted = formatter(value);
+                if (formatted === undefined || formatted === null || formatted === '') return;
+                fields.push(`${label}: ${formatted}`);
+            };
+
+            if (cmdType === 'get_status') {
+                add('在线', result.online, value => value ? '是' : '否');
+                add('健康', result.health_level);
+                add('提示', result.health_message);
+                add('应用', result.app_version || result.version);
+                add('Agent', result.edge_agent_version);
+                add('当前发布', result.ota?.current_release || result.ota?.current_version, releaseName);
+                return fields;
+            }
+
+            if (cmdType === 'get_device_info') {
+                add('设备', result.device_id);
+                add('站点', result.site_id);
+                add('平台', result.platform);
+                add('应用', result.app_version);
+                add('Agent', result.edge_agent_version);
+                return fields;
+            }
+
+            if (cmdType === 'app_get_version' || cmdType === 'app_check_update') {
+                add('状态', result.status);
+                add('当前版本', result.current_version || result.app_version);
+                add('当前发布', result.current_release, releaseName);
+                add('上一发布', result.previous_release, releaseName);
+                return fields;
+            }
+
+            if (cmdType === 'config_validate') {
+                if (result.valid === true) add('校验', '通过');
+                if (result.valid === false) add('校验', '失败');
+                if (Array.isArray(result.sections)) add('配置节', `${result.sections.length} 个`);
+                return fields;
+            }
+
+            if (cmdType === 'config_get') {
+                add('大小', result.size, formatFileSize);
+                add('SHA256', result.sha256, shortHash);
+                return fields;
+            }
+
+            if (cmdType === 'model_get_info') {
+                const models = result.models;
+                if (Array.isArray(models)) add('模型', `${models.length} 个`);
+                if (models && typeof models === 'object' && !Array.isArray(models)) {
+                    add('模型', Object.keys(models).join(', '));
+                }
+                return fields;
+            }
+
+            if (cmdType === 'collect_diagnostics') {
+                add('文件', result.path, releaseName);
+                add('大小', result.size, formatFileSize);
+                add('SHA256', result.sha256, shortHash);
+                return fields;
+            }
+
+            if (cmdType === 'restart_service') {
+                add('服务', result.service);
+                add('状态', result.status);
+                add('健康探测', result.health_attempts, value => `${value} 次`);
+                return fields;
+            }
+
+            if (cmdType.includes('update') || cmdType.includes('rollback') || cmdType.includes('upgrade')) {
+                add('状态', result.status);
+                add('版本', result.version || result.current_version);
+                add('模型', result.model_type);
+                add('SHA256', result.sha256, shortHash);
+                add('备份', result.backup, releaseName);
+                add('目标', result.target, releaseName);
+                return fields;
+            }
+
+            return fields;
+        }
+
+        function compactCommandResult(result) {
+            if (result === undefined || result === null || result === '') return '';
+            if (typeof result !== 'object') return compactCommandValue(result);
+            if (Array.isArray(result)) return `列表 ${result.length} 项`;
+            return Object.entries(result)
+                .filter(([, value]) => value !== undefined && value !== null && value !== '')
+                .slice(0, 6)
+                .map(([key, value]) => `${commandFieldLabel(key)}: ${compactCommandValue(value, key)}`)
+                .join(' · ');
+        }
+
+        function commandFieldLabel(key) {
+            const labels = {
+                app_version: '应用',
+                edge_agent_version: 'Agent',
+                health_level: '健康',
+                health_message: '提示',
+                current_release: '当前发布',
+                previous_release: '上一发布',
+                current_version: '当前版本',
+                device_id: '设备',
+                model_type: '模型',
+                sha256: 'SHA256'
+            };
+            return labels[key] || String(key).replace(/_/g, ' ');
+        }
+
+        function compactCommandValue(value, key = '') {
+            if (value === undefined || value === null) return '';
+            if (typeof value === 'boolean') return value ? '是' : '否';
+            if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+            if (Array.isArray(value)) return `${value.length} 项`;
+            if (typeof value === 'object') {
+                if (value.current_release) return releaseName(value.current_release);
+                if (value.current_version) return String(value.current_version);
+                return `${Object.keys(value).length} 字段`;
+            }
+            let text = String(value);
+            if (key.includes('release') || key === 'path' || key === 'target' || key === 'backup') {
+                text = releaseName(text);
+            } else if (key === 'sha256') {
+                text = shortHash(text);
+            }
+            return text.length > 80 ? `${text.slice(0, 80)}...` : text;
+        }
+
+        async function loadCommandHistory() {
+            if (commandHistoryPollTimeout) {
+                clearTimeout(commandHistoryPollTimeout);
+                commandHistoryPollTimeout = null;
+            }
+            const device = getSelectedDevice();
+            const container = document.getElementById('commandHistory');
+            if (!device) {
+                container.innerHTML = '<div class="empty-state">未选择设备</div>';
+                return;
+            }
+            try {
+                const resp = await fetch(API_BASE + `/api/devices/${encodeURIComponent(device.device_id)}/commands?limit=80`);
+                const data = await resp.json();
+                const commands = data.success ? data.commands.slice().reverse() : [];
+                if (!commands.length) {
+                    container.innerHTML = '<div class="empty-state">暂无命令</div>';
+                    return;
+                }
+                container.innerHTML = commands.map(command => {
+                    const progress = command.progress || {};
+                    const response = command.response || command.result || null;
+                    const state = normalizeCommandState(command);
+                    const percent = Math.max(0, Math.min(100, Number(progress.percent || 0)));
+                    const reason = command.payload?.reason || '';
+                    const ticket = command.payload?.ticket_id || '';
+                    const resultSummary = commandResultSummary(command);
+                    const resultMessage = commandStateMessage(command, state, resultSummary);
+                    const hasDeviceSignal = Boolean(response || progress.status || percent > 0);
+                    const deliveryText = state.phase === 'send_failed'
+                        ? '发送失败'
+                        : (hasDeviceSignal ? '已确认' : '未确认');
+                    const ackText = response
+                        ? `response @ ${formatTimestamp(response.timestamp || command.responded_at)}`
+                        : (progress.status ? `progress ${percent}% @ ${formatTimestamp(progress.timestamp)}` : 'waiting for device response');
+                    return `
+                        <div class="command-log-entry ${escapeHtml(state.phase)}">
+                            <div class="command-log-line">
+                                <span class="command-log-time">${formatTimestamp(command.timestamp)}</span>
+                                <span class="command-log-command">${escapeHtml(commandLabel(command.cmd_type))}</span>
+                                <span class="pill ${state.className}">${escapeHtml(state.label)}</span>
+                            </div>
+                            <div class="command-log-meta">cmd_id=${escapeHtml(command.cmd_id || '')} device=${escapeHtml(command.device_id || '')}</div>
+                            <div class="command-log-meta">送达=${escapeHtml(deliveryText)} · 执行=${escapeHtml(state.label)} · ${escapeHtml(ackText)}</div>
+                            ${reason ? `<div class="command-log-meta">reason=${escapeHtml(reason)}${ticket ? ` · ticket=${escapeHtml(ticket)}` : ''}</div>` : ''}
+                            ${resultMessage ? `<div class="command-log-message">${escapeHtml(resultMessage)}</div>` : ''}
+                            ${resultSummary ? `<div class="command-log-result">${escapeHtml(resultSummary)}</div>` : ''}
+                            ${!response && percent > 0 ? `<div class="command-log-progress"><i style="width:${percent}%"></i></div>` : ''}
+                        </div>
+                    `;
+                }).join('');
+                const hasPending = commands.some(command => {
+                    const phase = normalizeCommandState(command).phase;
+                    return phase === 'sent' || phase === 'dispatching' || phase === 'running';
+                });
+                if (hasPending && document.getElementById('section-commands')?.classList.contains('active')) {
+                    commandHistoryPollTimeout = setTimeout(loadCommandHistory, 2500);
+                }
+            } catch (error) {
+                container.innerHTML = '<div class="empty-state">命令历史不可达</div>';
+            }
+        }
+
+        async function loadAudit() {
+            const container = document.getElementById('auditList');
+            const count = document.getElementById('auditCount');
+            try {
+                const resp = await fetch(API_BASE + '/api/audit?limit=120');
+                const data = await resp.json();
+                if (!data.success) {
+                    container.innerHTML = '<div class="empty-state">暂无审计权限</div>';
+                    return;
+                }
+                const records = data.records.slice().reverse();
+                if (count) count.textContent = `${records.length} 条记录`;
+                if (!records.length) {
+                    container.innerHTML = '<div class="empty-state">暂无审计</div>';
+                    return;
+                }
+                container.innerHTML = records.map(record => {
+                    const details = record.details || {};
+                    const path = record.request?.path || '';
+                    const method = record.request?.method || '';
+                    const detailEntries = Object.entries(details)
+                        .filter(([key, value]) => value !== '' && value !== null && value !== undefined)
+                        .slice(0, 6)
+                        .map(([key, value]) => `<code>${escapeHtml(key)}=${escapeHtml(compactAuditValue(value))}</code>`)
+                        .join('');
+                    return `
+                        <div class="audit-row ${record.success ? 'succeeded' : 'failed'}">
+                            <div class="audit-time">${formatTimestamp(record.ts)}</div>
+                            <div class="audit-marker" aria-hidden="true"></div>
+                            <div class="audit-main">
+                                <strong>
+                                    ${escapeHtml(auditEventLabel(record.event))}
+                                    <span class="audit-event-code">${escapeHtml(record.event || '')}</span>
+                                    <span class="pill ${record.success ? 'ok' : 'danger'}">${record.success ? '成功' : '失败'}</span>
+                                </strong>
+                                <div class="audit-meta">
+                                    <span>操作者 ${escapeHtml(record.actor || 'anonymous')}</span>
+                                    ${record.role ? `<span>角色 ${escapeHtml(record.role)}</span>` : ''}
+                                    ${path ? `<span>${escapeHtml(method)} ${escapeHtml(path)}</span>` : ''}
+                                </div>
+                                ${detailEntries ? `<div class="audit-detail">${detailEntries}</div>` : ''}
+                            </div>
+                            ${record.record_hash ? `<code class="audit-hash" title="${escapeHtml(record.record_hash)}">hash ${escapeHtml(shortHash(record.record_hash))}</code>` : '<span></span>'}
+                        </div>
+                    `;
+                }).join('');
+            } catch (error) {
+                if (count) count.textContent = '';
+                container.innerHTML = '<div class="empty-state">审计不可达</div>';
+            }
+        }
+
+        function auditEventLabel(event) {
+            const labels = {
+                command_sent: '命令已提交',
+                command_send_failed: '命令发送失败',
+                command_authorization_rejected: '命令授权拒绝',
+                command_confirmation_rejected: '命令确认拒绝',
+                command_idempotent_replay: '幂等命令复用',
+                recording_uploaded: '录像已上传',
+                recording_deleted: '录像已删除',
+                recording_downloaded: '录像已下载',
+                login_success: '登录成功',
+                api_auth_rejected: 'API 认证拒绝',
+                api_authorization_rejected: 'API 授权拒绝'
+            };
+            return labels[event] || event || '未命名事件';
+        }
+
+        function compactAuditValue(value) {
+            const text = typeof value === 'object' ? JSON.stringify(value) : String(value);
+            return text.length > 160 ? `${text.slice(0, 160)}...` : text;
+        }
+
+        function startAutoRefresh() {
+            if (autoRefreshInterval) clearInterval(autoRefreshInterval);
+            if (telemetryRefreshInterval) clearInterval(telemetryRefreshInterval);
+            refreshTimer = 30;
+            autoRefreshInterval = setInterval(() => {
+                refreshTimer -= 1;
+                document.getElementById('autoRefresh').textContent = refreshTimer;
+                if (refreshTimer <= 0) {
+                    refreshTimer = 30;
+                    refreshAll();
+                }
+            }, 1000);
+            telemetryRefreshInterval = setInterval(loadTelemetry, 3000);
+        }
+
+        function getSelectedDevice() {
+            return devices.find(device => device.device_id === selectedDeviceId) || null;
+        }
+
+        function isTelemetryOnlyDevice(device) {
+            const status = device?.last_status || {};
+            const telemetry = device?.last_telemetry || {};
+            return status.source === 'rk3568_telemetry' || telemetry.source === 'rk3568_telemetry';
+        }
+
+        function updateControlAvailability(enabled) {
+            document.querySelectorAll('.requires-control').forEach(button => {
+                button.disabled = !enabled;
+                button.title = enabled ? '' : '当前设备只有遥测接入，远程控制代理未启用';
             });
         }
 
-        // 发送标签更新
-        async function sendLabelUpdate() {
-            if (!currentDeviceId) return;
-            const modelType = document.getElementById('labelModelType').value;
-            const labelsText = document.getElementById('labelContent').value;
+        function updateTime() {
+            document.getElementById('serverTime').textContent = new Date().toLocaleString('zh-CN');
+        }
 
-            if (!labelsText) {
-                showToast('请输入标签内容', 'error');
+        function showToast(message, type = 'success') {
+            const toast = document.getElementById('toast');
+            toast.textContent = message;
+            toast.className = `toast ${type}`;
+            toast.style.display = 'block';
+            setTimeout(() => {
+                toast.style.display = 'none';
+            }, 3000);
+        }
+
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, ch => ({
+                '&': '&amp;',
+                '<': '&lt;',
+                '>': '&gt;',
+                '"': '&quot;',
+                "'": '&#39;'
+            }[ch]));
+        }
+
+        function newIdempotencyKey() {
+            if (window.crypto && typeof crypto.randomUUID === 'function') {
+                return crypto.randomUUID();
+            }
+            return `idemp-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        }
+
+        function formatFileSize(bytes) {
+            if (!Number.isFinite(bytes)) return '0 B';
+            if (bytes < 1024) return `${bytes} B`;
+            if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+            return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+        }
+
+        function formatTimestamp(value) {
+            let number = Number(value || 0);
+            if (!number) return 'unknown';
+            if (number < 100000000000) number *= 1000;
+            return new Date(number).toLocaleString('zh-CN');
+        }
+
+        function formatUptime(seconds) {
+            const total = Number(seconds || 0);
+            const days = Math.floor(total / 86400);
+            const hours = Math.floor((total % 86400) / 3600);
+            const mins = Math.floor((total % 3600) / 60);
+            if (days > 0) return `${days}d ${hours}h`;
+            if (hours > 0) return `${hours}h ${mins}m`;
+            return `${mins}m`;
+        }
+
+        function shortHash(value) {
+            if (!value) return 'unknown';
+            const text = String(value);
+            return text.length > 18 ? `${text.slice(0, 16)}...` : text;
+        }
+
+        function releaseName(value) {
+            if (!value) return 'none';
+            const parts = String(value).split('/').filter(Boolean);
+            return parts[parts.length - 1] || 'none';
+        }
+
+        function commandLabel(cmdType) {
+            const labels = {
+                get_status: '状态刷新',
+                collect_diagnostics: '诊断收集',
+                config_get: '配置读取',
+                config_validate: '配置校验',
+                get_device_info: '设备信息',
+                model_get_info: '模型信息',
+                app_get_version: '应用版本',
+                restart_service: '服务重启',
+                reboot_device: '设备重启',
+                model_update: '模型下发',
+                config_update: '配置下发',
+                label_update: '标签下发',
+                model_rollback: '模型回滚',
+                config_rollback: '配置回滚',
+                app_upgrade: '应用升级',
+                app_rollback: '应用回滚'
+            };
+            return labels[cmdType] || cmdType;
+        }
+
+        // ========== 录制相关功能 ==========
+
+        async function loadRecordingStats() {
+            try {
+                const resp = await fetch(API_BASE + '/api/recordings/stats');
+                const data = await resp.json();
+                if (!data.success) return;
+
+                const stats = data.stats || {};
+                document.getElementById('recTotalCount').textContent = stats.total_count || 0;
+                document.getElementById('recTotalSize').textContent = formatFileSize(stats.total_size_bytes || 0);
+
+                const devices = stats.devices || {};
+                document.getElementById('recDeviceCount').textContent = Object.keys(devices).length;
+
+                // 当前设备筛选的录制数
+                const filter = document.getElementById('recDeviceFilter')?.value;
+                let currentCount = 0;
+                if (filter) {
+                    currentCount = devices[filter]?.count || 0;
+                } else {
+                    currentCount = stats.total_count || 0;
+                }
+                document.getElementById('recCurrentDeviceCount').textContent = currentCount;
+
+                // 存储状态
+                const totalSizeGB = (stats.total_size_bytes || 0) / (1024 * 1024 * 1024);
+                document.getElementById('recStorageStatus').textContent = totalSizeGB > 10 ? '告警' : '正常';
+                document.getElementById('recStorageInfo').textContent = `${totalSizeGB.toFixed(1)} GB`;
+            } catch (error) {
+                console.error('Failed to load recording stats:', error);
+            }
+        }
+
+        function populateRecordingDeviceFilter() {
+            const select = document.getElementById('recDeviceFilter');
+            if (!select) return;
+
+            const currentValue = select.value;
+            select.innerHTML = '<option value="">全部设备</option>';
+
+            devices.forEach(device => {
+                const option = document.createElement('option');
+                option.value = device.device_id;
+                option.textContent = device.device_id;
+                select.appendChild(option);
+            });
+
+            if (currentValue) {
+                select.value = currentValue;
+            }
+        }
+
+        async function loadRecordings() {
+            const deviceFilter = document.getElementById('recDeviceFilter')?.value || '';
+            const dateFilter = document.getElementById('recDateFilter')?.value;
+            recordingPage = 1;
+
+            try {
+                const url = new URL('/api/recordings', window.location.origin);
+                if (deviceFilter) url.searchParams.set('device_id', deviceFilter);
+                url.searchParams.set('limit', '1000');
+
+                const resp = await fetch(url.pathname + url.search);
+                const data = await resp.json();
+                recordings = data.success ? data.recordings || [] : [];
+
+                // 按日期筛选
+                if (dateFilter) {
+                    const filterDate = new Date(dateFilter).toDateString();
+                    recordings = recordings.filter(rec => {
+                        const recDate = new Date(rec.uploaded_at).toDateString();
+                        return recDate === filterDate;
+                    });
+                }
+
+                renderRecordings();
+                loadRecordingStats();
+            } catch (error) {
+                console.error('Failed to load recordings:', error);
+                document.getElementById('recordingList').innerHTML =
+                    '<div class="empty-state">加载失败</div>';
+            }
+        }
+
+        function renderRecordings() {
+            const container = document.getElementById('recordingList');
+            const pager = document.getElementById('recordingPagination');
+            if (!container) return;
+
+            if (!recordings.length) {
+                container.innerHTML = '<div class="empty-state">暂无录制</div>';
+                if (pager) pager.innerHTML = '';
                 return;
             }
 
-            // 解析标签
-            const labels = labelsText.split('\n').filter(l => l.trim()).map((name, i) => ({
-                id: i,
-                name: name.trim()
-            }));
+            const totalPages = Math.max(1, Math.ceil(recordings.length / RECORDINGS_PAGE_SIZE));
+            recordingPage = Math.max(1, Math.min(recordingPage, totalPages));
+            const start = (recordingPage - 1) * RECORDINGS_PAGE_SIZE;
+            const pageItems = recordings.slice(start, start + RECORDINGS_PAGE_SIZE);
 
-            await sendCommand(currentDeviceId, 'label_update', {
-                model_type: modelType,
-                labels
-            });
-        }
+            container.innerHTML = `
+                <div class="recording-table-wrap">
+                    <table class="recording-table">
+                        <thead>
+                            <tr>
+                                <th>设备 / 事件</th>
+                                <th>上传时间</th>
+                                <th>时长</th>
+                                <th>大小</th>
+                                <th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${pageItems.map(rec => {
+                const eventBadge = getEventBadge(rec.event_types);
+                const uploadedAt = rec.uploaded_at
+                    ? new Date(rec.uploaded_at).toLocaleString('zh-CN')
+                    : '未知';
+                const duration = rec.duration_sec
+                    ? formatDuration(rec.duration_sec)
+                    : '--';
+                const isSelected = selectedRecording &&
+                    selectedRecording.id === rec.id &&
+                    selectedRecording.device_id === rec.device_id;
+                const camera = rec.camera_id >= 0 ? `Camera ${rec.camera_id}` : 'Camera --';
 
-        // 重启服务
-        async function sendRestart(deviceId) {
-            if (confirm('确定要重启该设备的服务吗？')) {
-                await sendCommand(deviceId, 'restart_service');
+                const deviceArg = jsArg(rec.device_id);
+                const idArg = jsArg(rec.id);
+                const fileArg = jsArg(rec.file_path || rec.id);
+
+                return `
+                                <tr class="${isSelected ? 'selected' : ''}" onclick="selectRecording(${deviceArg}, ${idArg})">
+                                    <td>
+                                        <strong>${escapeHtml(rec.device_id)}</strong>
+                                        <small>${eventBadge} ${escapeHtml(camera)}</small>
+                                    </td>
+                                    <td>${uploadedAt}</td>
+                                    <td>${duration}</td>
+                                    <td>${formatFileSize(rec.file_size_bytes || 0)}</td>
+                                    <td>
+                                        <div class="recording-actions">
+                                            <button class="btn primary" onclick="event.stopPropagation(); playRecording(${deviceArg}, ${fileArg})">
+                                播放
+                            </button>
+                                            <button class="btn light" onclick="event.stopPropagation(); downloadRecording(${deviceArg}, ${fileArg})">
+                                下载
+                            </button>
+                                            <button class="btn danger" onclick="event.stopPropagation(); deleteRecording(${deviceArg}, ${fileArg})">
+                                删除
+                            </button>
+                                        </div>
+                                    </td>
+                                </tr>
+                `;
+                            }).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+
+            if (pager) {
+                pager.innerHTML = `
+                    <span>第 ${recordingPage} / ${totalPages} 页 · 共 ${recordings.length} 条</span>
+                    <div class="toolbar">
+                        <button class="btn light" ${recordingPage <= 1 ? 'disabled' : ''} onclick="changeRecordingPage(-1)">上一页</button>
+                        <button class="btn light" ${recordingPage >= totalPages ? 'disabled' : ''} onclick="changeRecordingPage(1)">下一页</button>
+                    </div>
+                `;
             }
         }
 
-        // 重启设备
-        async function sendReboot(deviceId) {
-            if (confirm('确定要重启该设备吗？这将中断所有正在进行的任务。')) {
-                await sendCommand(deviceId, 'reboot_device');
+        function changeRecordingPage(delta) {
+            recordingPage += delta;
+            renderRecordings();
+        }
+
+        function getEventBadge(eventTypes) {
+            if (!eventTypes) return '<span class="recording-badge other">录制</span>';
+            const types = eventTypes.toLowerCase();
+            if (types.includes('person')) return '<span class="recording-badge person">人员</span>';
+            if (types.includes('fire')) return '<span class="recording-badge fire">火焰</span>';
+            if (types.includes('ppe')) return '<span class="recording-badge ppe">安全帽</span>';
+            return '<span class="recording-badge other">事件</span>';
+        }
+
+        function jsArg(value) {
+            return escapeHtml(JSON.stringify(String(value ?? '')));
+        }
+
+        function formatDuration(seconds) {
+            if (!seconds) return '0s';
+            if (seconds < 60) return `${seconds}s`;
+            const mins = Math.floor(seconds / 60);
+            const secs = seconds % 60;
+            return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+        }
+
+        function selectRecording(deviceId, recordingId) {
+            selectedRecording = recordings.find(r =>
+                r.device_id === deviceId && (r.id === recordingId || r.file_path?.startsWith(recordingId))
+            );
+
+            if (selectedRecording) {
+                renderRecordingDetail();
+                renderRecordings();
             }
         }
 
-        // 收集诊断
-        async function collectDiagnostics(deviceId) {
-            await sendCommand(deviceId, 'collect_diagnostics');
-            showToast('诊断包收集请求已发送');
+        function renderRecordingDetail() {
+            const container = document.getElementById('recordingDetail');
+            if (!container || !selectedRecording) {
+                container.innerHTML = '<div class="empty-state">选择录制查看详情</div>';
+                return;
+            }
+
+            const rec = selectedRecording;
+            const deviceArg = jsArg(rec.device_id);
+            const fileArg = jsArg(rec.file_path || rec.id);
+            container.innerHTML = `
+                <div class="detail-grid">
+                    <div class="fact">
+                        <span>设备 ID</span>
+                        <strong>${escapeHtml(rec.device_id || '')}</strong>
+                    </div>
+                    <div class="fact">
+                        <span>录制 ID</span>
+                        <strong>${escapeHtml(rec.id || '')}</strong>
+                    </div>
+                    <div class="fact">
+                        <span>事件类型</span>
+                        <strong>${escapeHtml(rec.event_types || '未知')}</strong>
+                    </div>
+                    <div class="fact">
+                        <span>时长</span>
+                        <strong>${formatDuration(rec.duration_sec)}</strong>
+                    </div>
+                    <div class="fact">
+                        <span>文件大小</span>
+                        <strong>${formatFileSize(rec.file_size_bytes || 0)}</strong>
+                    </div>
+                    <div class="fact">
+                        <span>上传时间</span>
+                        <strong>${rec.uploaded_at ? new Date(rec.uploaded_at).toLocaleString('zh-CN') : '未知'}</strong>
+                    </div>
+                    <div class="fact">
+                        <span>录制开始</span>
+                        <strong>${rec.start_real_ms ? new Date(rec.start_real_ms).toLocaleString('zh-CN') : '未知'}</strong>
+                    </div>
+                    <div class="fact">
+                        <span>触发时间</span>
+                        <strong>${rec.trigger_real_ms ? new Date(rec.trigger_real_ms).toLocaleString('zh-CN') : '未知'}</strong>
+                    </div>
+                    <div class="fact">
+                        <span>摄像头</span>
+                        <strong>Camera ${rec.camera_id >= 0 ? rec.camera_id : '未知'}</strong>
+                    </div>
+                </div>
+                <div style="margin-top:16px;display:flex;gap:10px;">
+                    <button class="btn primary" onclick="playRecording(${deviceArg}, ${fileArg})">
+                        播放
+                    </button>
+                    <button class="btn light" onclick="downloadRecording(${deviceArg}, ${fileArg})">
+                        下载
+                    </button>
+                    <button class="btn danger" onclick="deleteRecording(${deviceArg}, ${fileArg})">
+                        删除
+                    </button>
+                </div>
+            `;
         }
 
-        // 点击 Modal 背景关闭
-        document.getElementById('deviceModal').addEventListener('click', function(e) {
-            if (e.target === this) {
-                closeModal();
-            }
-        });
+        function closeRecordingDetail() {
+            selectedRecording = null;
+            document.getElementById('recordingDetail').innerHTML = '<div class="empty-state">选择录制查看详情</div>';
+            renderRecordings();
+        }
 
-        // ESC 关闭 Modal
-        document.addEventListener('keydown', function(e) {
-            if (e.key === 'Escape') {
-                closeModal();
+        async function recordingUrl(deviceId, filename) {
+            const encodedDevice = encodeURIComponent(deviceId);
+            const encodedFile = encodeURIComponent(filename);
+            const response = await fetch(
+                `/api/recordings/${encodedDevice}/${encodedFile}/access-token`);
+            const data = await response.json();
+            if (!response.ok || !data.success || !data.download_token) {
+                throw new Error(data.error || '无法获取录像访问凭据');
             }
-        });
+            return `/api/recordings/${encodedDevice}/${encodedFile}?download_token=${encodeURIComponent(data.download_token)}`;
+        }
+
+        function resetPlayer(message) {
+            const container = document.getElementById('playerContainer');
+            const video = container.querySelector('video');
+            if (video) {
+                video.pause();
+                video.removeAttribute('src');
+                video.load();
+            }
+            const placeholder = document.createElement('span');
+            placeholder.id = 'playerPlaceholder';
+            placeholder.textContent = message || '正在加载...';
+            container.replaceChildren(placeholder);
+            return container;
+        }
+
+        async function playRecording(deviceId, filename) {
+            const requestSeq = ++playerRequestSeq;
+            document.getElementById('playerTitle').textContent = '录制播放';
+            document.getElementById('playerInfo').innerHTML = '';
+            document.getElementById('recordingPlayerDrawer').classList.add('active');
+            const container = resetPlayer('正在加载...');
+            try {
+                const url = await recordingUrl(deviceId, filename);
+                if (requestSeq !== playerRequestSeq) return;
+                const video = document.createElement('video');
+                video.controls = true;
+                video.autoplay = true;
+                video.preload = 'metadata';
+                video.style.width = '100%';
+                video.style.maxHeight = '60vh';
+                video.src = url;
+                video.addEventListener('loadedmetadata', () => {
+                    document.getElementById('playerInfo').textContent = filename;
+                }, {once: true});
+                video.addEventListener('error', () => {
+                    document.getElementById('playerInfo').textContent = '视频加载失败';
+                });
+                container.replaceChildren(video);
+            } catch (error) {
+                if (requestSeq === playerRequestSeq) {
+                    resetPlayer('视频加载失败');
+                    showToast(error.message || '无法打开录像', 'error');
+                }
+            }
+        }
+
+        async function downloadRecording(deviceId, filename) {
+            try {
+                const url = await recordingUrl(deviceId, filename);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = filename;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                showToast('开始下载: ' + filename);
+            } catch (error) {
+                showToast(error.message || '无法下载录像', 'error');
+            }
+        }
+
+        async function deleteRecording(deviceId, filename) {
+            if (!window.confirm(`删除录像 ${filename}？此操作不可恢复。`)) return;
+            try {
+                const response = await fetch(
+                    `/api/recordings/${encodeURIComponent(deviceId)}/${encodeURIComponent(filename)}`,
+                    {method: 'DELETE'});
+                const data = await response.json();
+                if (!response.ok || !data.success) {
+                    throw new Error(data.error || '删除失败');
+                }
+                if (selectedRecording && selectedRecording.device_id === deviceId &&
+                    selectedRecording.file_path === filename) {
+                    closeRecordingDetail();
+                }
+                showToast('录像已删除');
+                loadRecordings();
+            } catch (error) {
+                showToast(error.message || '无法删除录像', 'error');
+            }
+        }
+
+        function closePlayer() {
+            playerRequestSeq += 1;
+            resetPlayer('正在加载播放器...');
+            document.getElementById('recordingPlayerDrawer').classList.remove('active');
+        }
     </script>
 </body>
 </html>

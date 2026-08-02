@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonValue>
 #include <QRegularExpression>
@@ -23,6 +24,12 @@ QString readFirstLine(const QString& path) {
     return QString::fromUtf8(file.readLine()).trimmed();
 }
 
+QString readTextFile(const QString& path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return {};
+    return QString::fromUtf8(file.readAll());
+}
+
 double firstNumber(const QString& text, double fallback = 0.0) {
     static const QRegularExpression re(QStringLiteral("(-?\\d+(?:\\.\\d+)?)"));
     const auto match = re.match(text);
@@ -37,6 +44,39 @@ double readPercentLike(const QStringList& paths) {
         const QString text = readFirstLine(path);
         if (!text.isEmpty()) return firstNumber(text, 0.0);
     }
+    return 0.0;
+}
+
+double readRgaLoadPercent(const QStringList& paths) {
+    static const QRegularExpression load_re(
+        QStringLiteral("\\bload\\s*=\\s*(-?\\d+(?:\\.\\d+)?)\\s*%"));
+    static const QRegularExpression percent_re(
+        QStringLiteral("(-?\\d+(?:\\.\\d+)?)\\s*%"));
+
+    for (const QString& path : paths) {
+        const QString text = readTextFile(path);
+        if (text.isEmpty()) continue;
+
+        double best_load = -1.0;
+        auto it = load_re.globalMatch(text);
+        while (it.hasNext()) {
+            const auto match = it.next();
+            bool ok = false;
+            const double value = match.captured(1).toDouble(&ok);
+            if (ok && std::isfinite(value)) best_load = std::max(best_load, value);
+        }
+        if (best_load >= 0.0) return std::max(0.0, std::min(100.0, best_load));
+
+        it = percent_re.globalMatch(text);
+        while (it.hasNext()) {
+            const auto match = it.next();
+            bool ok = false;
+            const double value = match.captured(1).toDouble(&ok);
+            if (ok && std::isfinite(value)) best_load = std::max(best_load, value);
+        }
+        if (best_load >= 0.0) return std::max(0.0, std::min(100.0, best_load));
+    }
+
     return 0.0;
 }
 
@@ -198,6 +238,90 @@ QJsonObject jsonObject(const QJsonObject& object, const QString& key) {
     return value.isObject() ? value.toObject() : QJsonObject{};
 }
 
+QStringList jsonStringList(const QJsonObject& object, const QString& key) {
+    QStringList result;
+    const QJsonValue value = object.value(key);
+    if (!value.isArray()) return result;
+    const QJsonArray array = value.toArray();
+    result.reserve(array.size());
+    for (const QJsonValue& item : array) {
+        if (item.isString()) result.push_back(item.toString());
+    }
+    return result;
+}
+
+QString streamDisplayName(const QString& stream) {
+    bool ok = false;
+    const int index = stream.toInt(&ok);
+    if (ok && index == 6) return QStringLiteral("IMX");
+    if (ok && index >= 1 && index <= 5) return QStringLiteral("C%1").arg(index);
+    return QStringLiteral("S%1").arg(stream);
+}
+
+QString compactHealthIssue(const QString& issue) {
+    static const QRegularExpression frame_drops_re(
+        QStringLiteral("^Stream\\s+(\\d+)\\s+high frame drops:\\s+(\\d+)"));
+    static const QRegularExpression queue_re(
+        QStringLiteral("^Stream\\s+(\\d+)\\s+queue[^:]*:\\s*(.+)$"));
+    static const QRegularExpression no_person_re(
+        QStringLiteral("^Stream\\s+(\\d+)\\s+has no Person NPU completions"));
+    static const QRegularExpression no_ppe_re(
+        QStringLiteral("^Stream\\s+(\\d+)\\s+has no PPE NPU completions"));
+
+    QRegularExpressionMatch match = frame_drops_re.match(issue);
+    if (match.hasMatch()) {
+        return QStringLiteral("%1丢帧 %2")
+            .arg(streamDisplayName(match.captured(1)))
+            .arg(match.captured(2));
+    }
+
+    match = queue_re.match(issue);
+    if (match.hasMatch()) {
+        return QStringLiteral("%1队列 %2")
+            .arg(streamDisplayName(match.captured(1)))
+            .arg(match.captured(2));
+    }
+
+    match = no_person_re.match(issue);
+    if (match.hasMatch()) {
+        return QStringLiteral("%1无Person")
+            .arg(streamDisplayName(match.captured(1)));
+    }
+
+    match = no_ppe_re.match(issue);
+    if (match.hasMatch()) {
+        return QStringLiteral("%1无PPE")
+            .arg(streamDisplayName(match.captured(1)));
+    }
+
+    if (issue.startsWith(QStringLiteral("NPU temperature critical"))) {
+        return QStringLiteral("NPU温度Critical");
+    }
+    if (issue.startsWith(QStringLiteral("NPU temperature elevated"))) {
+        return QStringLiteral("NPU温度偏高");
+    }
+    if (issue.startsWith(QStringLiteral("Memory usage critical"))) {
+        return QStringLiteral("内存Critical");
+    }
+    if (issue.startsWith(QStringLiteral("Memory usage high"))) {
+        return QStringLiteral("内存偏高");
+    }
+    if (issue.startsWith(QStringLiteral("Inference latency critical"))) {
+        return QStringLiteral("推理延迟Critical");
+    }
+    if (issue.startsWith(QStringLiteral("Inference latency elevated"))) {
+        return QStringLiteral("推理延迟偏高");
+    }
+    if (issue.startsWith(QStringLiteral("Inference success rate critical"))) {
+        return QStringLiteral("推理成功率Critical");
+    }
+    if (issue.startsWith(QStringLiteral("Inference success rate low"))) {
+        return QStringLiteral("推理成功率偏低");
+    }
+
+    return issue;
+}
+
 double maxHistoryValue(const QVector<double>& a, const QVector<double>& b) {
     double peak = 0.0;
     for (double value : a) {
@@ -232,7 +356,7 @@ void MonitorMetrics::update() {
 
     npu_load_ = readPercentLike({QStringLiteral("/sys/kernel/debug/rknpu/load"),
                                  QStringLiteral("/proc/rknpu/load")});
-    rga_load_ = readPercentLike({QStringLiteral("/sys/kernel/debug/rkrga/load")});
+    rga_load_ = readRgaLoadPercent({QStringLiteral("/sys/kernel/debug/rkrga/load")});
     ddr_load_ = ddrLoadText();
     load_average_ = loadAverageText();
     soc_temp_ = jsonDouble(board_, QStringLiteral("cpu_temperature_c"),
@@ -299,15 +423,21 @@ QString MonitorMetrics::latencySummary(const QString& base_key) const {
         if (base_key == QStringLiteral("source_enc")) return QStringLiteral("no T1 timestamp");
         return QStringLiteral("waiting");
     }
-    return QStringLiteral("%1 / %2 / n%3")
-        .arg(formatNumber(jsonDouble(root_, base_key + QStringLiteral("_avg_ms")), 1, "ms"))
-        .arg(formatNumber(jsonDouble(root_, base_key + QStringLiteral("_max_ms")), 1, "ms"))
+    return QStringLiteral("%1 / %2 / %3")
+        .arg(formatNumber(jsonDouble(root_, base_key + QStringLiteral("_avg_ms")), 1))
+        .arg(formatNumber(jsonDouble(root_, base_key + QStringLiteral("_max_ms")), 1))
         .arg(formatInt(jsonDouble(root_, base_key + QStringLiteral("_count"))));
 }
 
 bool MonitorMetrics::streamLatencyAvailable(int stream_index) const {
     const QString prefix = QStringLiteral("stream_%1_").arg(stream_index + 1);
-    return jsonHasNumber(root_, prefix + QStringLiteral("e2e_ms"));
+    const QString count_key = prefix + QStringLiteral("e2e_count");
+    if (jsonHasNumber(root_, count_key)) {
+        return jsonDouble(root_, count_key) > 0.0 &&
+               jsonHasNumber(root_, prefix + QStringLiteral("e2e_ms"));
+    }
+    return jsonHasNumber(root_, prefix + QStringLiteral("e2e_ms")) &&
+           jsonDouble(root_, prefix + QStringLiteral("e2e_ms"), -1.0) > 0.0;
 }
 
 double MonitorMetrics::streamLatencyMs(int stream_index) const {
@@ -321,8 +451,7 @@ QString MonitorMetrics::streamStatus(int stream_index) const {
 }
 
 double MonitorMetrics::schedulerDiscarded() const {
-    return jsonDouble(root_, QStringLiteral("scheduler_expired")) +
-           jsonDouble(root_, QStringLiteral("scheduler_replaced"));
+    return jsonDouble(root_, QStringLiteral("scheduler_expired"));
 }
 
 double MonitorMetrics::schedulerRejects() const {
@@ -351,6 +480,34 @@ QString MonitorMetrics::metricsStatusText() const {
     if (stale_seconds_ > 30) return QStringLiteral("stale >30s");
     if (stale_seconds_ > 3) return QStringLiteral("stale %1s").arg(stale_seconds_);
     return QStringLiteral("fresh %1s").arg(std::max(0, stale_seconds_));
+}
+
+QStringList MonitorMetrics::healthIssues() const {
+    QStringList issues;
+    const QStringList criticals = jsonStringList(root_, QStringLiteral("health_criticals"));
+    const QStringList warnings = jsonStringList(root_, QStringLiteral("health_warnings"));
+    issues.reserve(criticals.size() + warnings.size());
+    for (const QString& issue : criticals) issues.push_back(compactHealthIssue(issue));
+    for (const QString& issue : warnings) issues.push_back(compactHealthIssue(issue));
+    return issues;
+}
+
+QString MonitorMetrics::healthIssueSummary(int max_items) const {
+    const QStringList issues = healthIssues();
+    if (issues.isEmpty()) return {};
+
+    const int shown = std::max(0, std::min(max_items, issues.size()));
+    QStringList visible;
+    visible.reserve(shown);
+    for (int i = 0; i < shown; ++i) visible.push_back(issues.at(i));
+
+    QString summary = visible.join(QStringLiteral(" | "));
+    const int remaining = issues.size() - shown;
+    if (remaining > 0) {
+        if (!summary.isEmpty()) summary += QStringLiteral(" | ");
+        summary += QStringLiteral("+%1").arg(remaining);
+    }
+    return summary;
 }
 
 double MonitorMetrics::processRssKb() const {
@@ -507,20 +664,15 @@ void MonitorMetrics::normalizeMetrics() {
         setMetricIfMissing(prefix + QStringLiteral("infer_fps"),
                            jsonDouble(pipe, QStringLiteral("inference_fps")));
 
-        const double last_total_us = jsonDouble(pipe, QStringLiteral("last_total_us"), -1.0);
-        if (last_total_us > 0.0) {
-            setMetricIfMissing(prefix + QStringLiteral("e2e_ms"), last_total_us / 1000.0);
-        } else {
-            const QStringList latency_keys = {
-                QStringLiteral("end_to_end_ms"),
-                QStringLiteral("e2e_ms"),
-                QStringLiteral("total_latency_ms"),
-                QStringLiteral("total_e2e_ms")};
-            for (const QString& key : latency_keys) {
-                if (jsonHasNumber(pipe, key)) {
-                    setMetricIfMissing(prefix + QStringLiteral("e2e_ms"), jsonDouble(pipe, key));
-                    break;
-                }
+        const QStringList latency_keys = {
+            QStringLiteral("end_to_end_ms"),
+            QStringLiteral("e2e_ms"),
+            QStringLiteral("total_latency_ms"),
+            QStringLiteral("total_e2e_ms")};
+        for (const QString& key : latency_keys) {
+            if (jsonHasNumber(pipe, key)) {
+                setMetricIfMissing(prefix + QStringLiteral("e2e_ms"), jsonDouble(pipe, key));
+                break;
             }
         }
 

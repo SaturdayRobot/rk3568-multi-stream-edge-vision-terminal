@@ -19,12 +19,19 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# 可选功能开关：SQLite 本地存储 与 MQTT 云端上传，可按需裁剪
-option(ENABLE_SQLITE "Enable SQLite local storage" ON)
+# 可选功能开关：MQTT 云端上传，可按需裁剪
 option(ENABLE_MQTT "Enable Mosquitto MQTT uploader" ON)
 option(ENABLE_REMOTE_MANAGEMENT
        "Enable unfinished Remote OTA and management module"
        OFF)
+option(ENABLE_MODEL_OTA
+       "Compile the model OTA feature gate (requires remote management)"
+       OFF)
+
+if(ENABLE_MODEL_OTA AND NOT ENABLE_REMOTE_MANAGEMENT)
+    message(FATAL_ERROR
+        "ENABLE_MODEL_OTA requires ENABLE_REMOTE_MANAGEMENT=ON")
+endif()
 
 # pthread 是基础依赖，找不到则终止
 find_package(Threads REQUIRED)
@@ -171,53 +178,112 @@ foreach(ff_lib IN LISTS FFMPEG_REQUIRED_LIBS)
     endif()
 endforeach()
 
-# --- 源文件（按模块分组）---
+# --- 源文件（按业务领域分组）---
 add_executable(${APP_NAME}
+    # 应用装配与配置
     ${PROJECT_ROOT}/src/main.cpp
     ${PROJECT_ROOT}/src/app/app_initializer.cpp
-    ${PROJECT_ROOT}/src/app/inference_result_dispatcher.cpp
+    ${PROJECT_ROOT}/src/app/app_services.cpp
+    ${PROJECT_ROOT}/src/app/runtime_monitor.cpp
     ${PROJECT_ROOT}/src/config/ini_config.cpp
-    ${PROJECT_ROOT}/src/data_collection/stream_loader.cpp
-    ${PROJECT_ROOT}/src/data_processing/mpp_decoder.cpp
-    ${PROJECT_ROOT}/src/data_processing/mpp_encoder.cpp
-    ${PROJECT_ROOT}/src/data_processing/postprocess.cpp
+
+    # 视频采集、编解码、同步、合成与输出
+    ${PROJECT_ROOT}/src/video/input/stream_loader.cpp
+    ${PROJECT_ROOT}/src/video/input/v4l2_camera_pipeline.cpp
+    ${PROJECT_ROOT}/src/video/input/visible_rtsp_pipeline.cpp
+    ${PROJECT_ROOT}/src/video/codec/mpp_decoder.cpp
+    ${PROJECT_ROOT}/src/video/codec/mpp_encoder.cpp
+    ${PROJECT_ROOT}/src/video/core/frame_hub.cpp
+    ${PROJECT_ROOT}/src/video/composition/mosaic_overlay_plan.cpp
+    ${PROJECT_ROOT}/src/video/composition/mosaic_stream_pipeline.cpp
+    ${PROJECT_ROOT}/src/video/output/encoded_media_service.cpp
+
+    # 模型、调度、运行时、结果与后处理
+    ${PROJECT_ROOT}/src/inference/model/model_registry.cpp
+    ${PROJECT_ROOT}/src/inference/scheduling/inference_job.cpp
+    ${PROJECT_ROOT}/src/inference/scheduling/inference_scheduler.cpp
+    ${PROJECT_ROOT}/src/inference/scheduling/npu_inference_worker.cpp
+    ${PROJECT_ROOT}/src/inference/runtime/inference_service.cpp
+    ${PROJECT_ROOT}/src/inference/results/detection_result_cache.cpp
+    ${PROJECT_ROOT}/src/inference/results/inference_result_collection.cpp
+    ${PROJECT_ROOT}/src/inference/results/result_store.cpp
+    ${PROJECT_ROOT}/src/inference/postprocess/postprocess.cpp
+
+    # 监控、网络、存储与硬件平台适配
     ${PROJECT_ROOT}/src/monitoring/board_status_collector.cpp
     ${PROJECT_ROOT}/src/monitoring/health_supervisor.cpp
     ${PROJECT_ROOT}/src/monitoring/metrics_collector.cpp
-    ${PROJECT_ROOT}/src/network/data_upload/mqtt_uploader.cpp
-    ${PROJECT_ROOT}/src/pipeline/detection_result_cache.cpp
-    ${PROJECT_ROOT}/src/pipeline/frame_hub.cpp
-    ${PROJECT_ROOT}/src/pipeline/inference_service.cpp
-    ${PROJECT_ROOT}/src/pipeline/inference_job.cpp
-    ${PROJECT_ROOT}/src/pipeline/inference_result_collection.cpp
-    ${PROJECT_ROOT}/src/pipeline/inference_scheduler.cpp
-    ${PROJECT_ROOT}/src/pipeline/model_registry.cpp
-    ${PROJECT_ROOT}/src/pipeline/npu_inference_worker.cpp
-    ${PROJECT_ROOT}/src/pipeline/result_store.cpp
-    # ${PROJECT_ROOT}/src/pipeline/result_store_concurrency_test.cpp  # 暂禁：与当前 API 不兼容
-    ${PROJECT_ROOT}/src/pipeline/six_stream_inference_verifier.cpp
-    ${PROJECT_ROOT}/src/pipeline/mosaic_stream_pipeline.cpp
-    ${PROJECT_ROOT}/src/pipeline/encoded_media_service.cpp
-    ${PROJECT_ROOT}/src/pipeline/rga_preprocessor.cpp
-    ${PROJECT_ROOT}/src/pipeline/v4l2_camera_pipeline.cpp
-    ${PROJECT_ROOT}/src/pipeline/visible_rtsp_pipeline.cpp
-    ${PROJECT_ROOT}/src/storage/sqlite_store.cpp
+    ${PROJECT_ROOT}/src/network/telemetry/mqtt_uploader.cpp
     ${PROJECT_ROOT}/src/storage/event_recorder.cpp
-    ${PROJECT_ROOT}/src/utils/thread_runtime.cpp
+    ${PROJECT_ROOT}/src/storage/recording_uploader.cpp
+    ${PROJECT_ROOT}/src/platform/rockchip/rga_dma_operations.cpp
+    ${PROJECT_ROOT}/src/platform/rockchip/rga_preprocessor.cpp
+    ${PROJECT_ROOT}/src/platform/runtime/thread_runtime.cpp
 )
 
 if(ENABLE_REMOTE_MANAGEMENT)
+    set(REMOTE_DEPENDENCY_ROOT
+        "${DEBIAN11_EXTRA_PATH}/usr"
+        CACHE PATH
+        "Target root containing remote-management headers and libraries")
+    find_path(REMOTE_NLOHMANN_INCLUDE_DIR
+        nlohmann/json.hpp
+        PATHS "${REMOTE_DEPENDENCY_ROOT}/include"
+        NO_DEFAULT_PATH)
+    find_path(REMOTE_OPENSSL_INCLUDE_DIR
+        openssl/sha.h
+        PATHS "${REMOTE_DEPENDENCY_ROOT}/include"
+        NO_DEFAULT_PATH)
+    find_path(REMOTE_MOSQUITTO_INCLUDE_DIR
+        mosquitto.h
+        PATHS "${REMOTE_DEPENDENCY_ROOT}/include"
+        NO_DEFAULT_PATH)
+    find_library(REMOTE_CRYPTO_LIBRARY
+        NAMES crypto
+        PATHS "${REMOTE_DEPENDENCY_ROOT}/lib/aarch64-linux-gnu"
+        NO_DEFAULT_PATH)
+    find_library(REMOTE_MOSQUITTO_LIBRARY
+        NAMES mosquitto
+        PATHS "${REMOTE_DEPENDENCY_ROOT}/lib/aarch64-linux-gnu"
+        NO_DEFAULT_PATH)
+
+    if(NOT REMOTE_NLOHMANN_INCLUDE_DIR OR
+       NOT REMOTE_OPENSSL_INCLUDE_DIR OR
+       NOT REMOTE_MOSQUITTO_INCLUDE_DIR OR
+       NOT REMOTE_CRYPTO_LIBRARY OR
+       NOT REMOTE_MOSQUITTO_LIBRARY)
+        message(FATAL_ERROR
+            "Remote management dependencies are incomplete under "
+            "${REMOTE_DEPENDENCY_ROOT}. Required: nlohmann/json.hpp, "
+            "openssl/sha.h, mosquitto.h, libcrypto and libmosquitto.")
+    endif()
+
     target_sources(${APP_NAME} PRIVATE
-        ${PROJECT_ROOT}/src/remote/config_manager.cpp
-        ${PROJECT_ROOT}/src/remote/model_manager.cpp
-        ${PROJECT_ROOT}/src/remote/label_manager.cpp
-        ${PROJECT_ROOT}/src/remote/command_handler.cpp
-        ${PROJECT_ROOT}/src/remote/mqtt_command_listener.cpp
-        ${PROJECT_ROOT}/src/remote/diagnostics_collector.cpp
+        ${PROJECT_ROOT}/src/remote/update/config_manager.cpp
+        ${PROJECT_ROOT}/src/remote/update/model_manager.cpp
+        ${PROJECT_ROOT}/src/remote/update/label_manager.cpp
+        ${PROJECT_ROOT}/src/remote/command/command_verifier.cpp
+        ${PROJECT_ROOT}/src/remote/command/command_handler.cpp
+        ${PROJECT_ROOT}/src/remote/transport/mqtt_command_listener.cpp
+        ${PROJECT_ROOT}/src/remote/diagnostics/diagnostics_collector.cpp
         ${PROJECT_ROOT}/src/remote/remote_manager.cpp
-        ${PROJECT_ROOT}/src/remote/remote_ipc_server.cpp
+        ${PROJECT_ROOT}/src/remote/transport/remote_ipc_server.cpp
+    )
+    target_include_directories(${APP_NAME} PRIVATE
+        ${REMOTE_NLOHMANN_INCLUDE_DIR}
+        ${REMOTE_OPENSSL_INCLUDE_DIR}
+        ${REMOTE_MOSQUITTO_INCLUDE_DIR}
     )
     target_compile_definitions(${APP_NAME} PRIVATE ENABLE_REMOTE_MANAGEMENT)
+    set(REMOTE_MANAGEMENT_LIBS
+        ${REMOTE_CRYPTO_LIBRARY}
+        ${REMOTE_MOSQUITTO_LIBRARY})
+endif()
+
+if(ENABLE_MODEL_OTA)
+    target_compile_definitions(${APP_NAME} PRIVATE RK_FEATURE_MODEL_OTA=1)
+else()
+    target_compile_definitions(${APP_NAME} PRIVATE RK_FEATURE_MODEL_OTA=0)
 endif()
 
 target_include_directories(${APP_NAME} PRIVATE
@@ -244,6 +310,7 @@ set(APP_LINK_LIBS
     ${FFMPEG_SYSROOT_LIBS_FILTERED}
     ${OpenCV_LIBS}
     dl   # dlopen/dlsym 动态加载，用于运行时加载模型
+    ${REMOTE_MANAGEMENT_LIBS}
 )
 
 # Rockchip 三件套条件链接：存在则加入，缺失仅警告
@@ -261,20 +328,6 @@ if(EXISTS ${RGA_RUNTIME_LIB})
     list(APPEND APP_LINK_LIBS ${RGA_RUNTIME_LIB})
 else()
     message(WARNING "RGA library not found: ${RGA_RUNTIME_LIB}")
-endif()
-
-# SQLite 条件链接：header 来自 debian11-extra，.so 从 SDK rootfs 获取
-if(ENABLE_SQLITE)
-    set(SQLITE3_HEADER "${DEBIAN11_EXTRA_PATH}/usr/include/sqlite3.h")
-    set(SQLITE3_RUNTIME "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/libsqlite3.so.0")
-    get_filename_component(SQLITE3_RUNTIME_REAL "${SQLITE3_RUNTIME}" REALPATH)
-    if(EXISTS "${SQLITE3_HEADER}" AND EXISTS "${SQLITE3_RUNTIME}")
-        target_compile_definitions(${APP_NAME} PRIVATE HAVE_SQLITE3)
-        list(APPEND APP_LINK_LIBS ${SQLITE3_RUNTIME})
-        target_include_directories(${APP_NAME} PRIVATE "${DEBIAN11_EXTRA_PATH}/usr/include")
-    else()
-        message(WARNING "SQLite3 not found, local storage disabled")
-    endif()
 endif()
 
 # Mosquitto MQTT 条件链接
@@ -314,22 +367,38 @@ install(TARGETS ${APP_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY ${PROJECT_ROOT}/config/ DESTINATION config)
 install(DIRECTORY ${PROJECT_ROOT}/model/ DESTINATION model
         FILES_MATCHING PATTERN "*.rknn" PATTERN "*.txt")
+if(EXISTS "${PROJECT_ROOT}/iqfiles")
+    install(DIRECTORY ${PROJECT_ROOT}/iqfiles/ DESTINATION iqfiles
+            FILES_MATCHING PATTERN "*.json" PATTERN "*.bin")
+endif()
 install(FILES
     ${PROJECT_ROOT}/systemd/rk_video_ai.service
     ${PROJECT_ROOT}/systemd/rkaiq_3A.service
     ${PROJECT_ROOT}/systemd/rk3568_monitor.service
+    ${PROJECT_ROOT}/systemd/rk3568_edge_agent.service
     DESTINATION systemd)
 install(FILES ${PROJECT_ROOT}/config/mosquitto.conf DESTINATION config)
 install(PROGRAMS
-    ${PROJECT_ROOT}/scripts/install_board_services.sh
-    ${PROJECT_ROOT}/scripts/clean_board_install.sh
-    ${PROJECT_ROOT}/scripts/start_board_services.sh
-    ${PROJECT_ROOT}/scripts/board_hardware_status.sh
-    DESTINATION scripts)
+    ${PROJECT_ROOT}/scripts/board/install_board_services.sh
+    ${PROJECT_ROOT}/scripts/board/clean_board_install.sh
+    ${PROJECT_ROOT}/scripts/board/start_board_services.sh
+    ${PROJECT_ROOT}/scripts/board/start_all.sh
+    ${PROJECT_ROOT}/scripts/board/health_probe.sh
+    ${PROJECT_ROOT}/scripts/board/stability_watch.sh
+    ${PROJECT_ROOT}/scripts/board/board_hardware_status.sh
+    ${PROJECT_ROOT}/scripts/board/install_edge_agent.sh
+    DESTINATION scripts/board)
+install(PROGRAMS ${PROJECT_ROOT}/src/edge_agent/edge_agent.py DESTINATION edge_agent)
+install(FILES ${PROJECT_ROOT}/src/edge_agent/README.md DESTINATION edge_agent)
+install(PROGRAMS ${PROJECT_ROOT}/start_all.sh DESTINATION .)
 install(DIRECTORY ${PROJECT_ROOT}/docs/ DESTINATION docs)
 install(FILES
     ${PROJECT_ROOT}/qt_monitor/CMakeLists.txt
     ${PROJECT_ROOT}/qt_monitor/main.cpp
+    ${PROJECT_ROOT}/qt_monitor/monitor_metrics.cpp
+    ${PROJECT_ROOT}/qt_monitor/monitor_metrics.h
+    ${PROJECT_ROOT}/qt_monitor/monitor_window.cpp
+    ${PROJECT_ROOT}/qt_monitor/monitor_window.h
     ${PROJECT_ROOT}/qt_monitor/README.md
     ${PROJECT_ROOT}/qt_monitor/toolchain.cmake
     DESTINATION qt_monitor)
@@ -350,6 +419,11 @@ install(FILES
     ${RGA_RUNTIME_LIB}
     DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+if(DEFINED MOSQUITTO_RUNTIME_REAL AND EXISTS "${MOSQUITTO_RUNTIME_REAL}")
+    install(FILES ${MOSQUITTO_RUNTIME_REAL}
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            RENAME libmosquitto.so.1)
+endif()
 # MPP SO 名是 librockchip_mpp.so.1，但交叉编译时开发包名为 librockchip_mpp.so，
 # 安装时重命名为 ld.so 期望的 SONAME
 install(FILES ${MPP_RUNTIME_LIB}
@@ -367,3 +441,4 @@ message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "OpenCV version: ${OpenCV_VERSION}")
 message(STATUS "Target: ${APP_NAME}")
 message(STATUS "Remote management: ${ENABLE_REMOTE_MANAGEMENT}")
+message(STATUS "Model OTA feature: ${ENABLE_MODEL_OTA}")

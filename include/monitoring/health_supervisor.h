@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-#include "pipeline/stream_identity.h"
+#include "core/stream_identity.h"
 
 namespace monitoring {
 
@@ -61,19 +61,19 @@ struct HealthStatus {
  */
 struct SystemMetrics {
     // NPU 温控
-    float npu_temperature = 0.0f;
-    int thermal_level = 0;        // 0=正常, 1=轻度, 2=中度, 3=重度
-    float throttle_factor = 1.0f;  // 节流因子，1.0=无节流
+    float npu_temperature = 0.0f;       // NPU 温度（摄氏度）
+    int thermal_level = 0;               // 节流等级：0=正常, 1=轻度, 2=中度, 3=重度
+    float throttle_factor = 1.0f;       // 节流因子，1.0=无节流，值越小性能越低
 
     // 内存
-    float memory_usage_percent = 0.0f;
-    std::uint64_t memory_used_bytes = 0;
+    float memory_usage_percent = 0.0f;   // 内存使用率（百分比）
+    std::uint64_t memory_used_bytes = 0; // 已使用内存（字节）
 
     // CPU
-    float cpu_usage_percent = 0.0f;
+    float cpu_usage_percent = 0.0f;      // CPU 使用率（百分比）
 
     // 磁盘
-    float disk_usage_percent = 0.0f;
+    float disk_usage_percent = 0.0f;     // 磁盘使用率（百分比）
 };
 
 /**
@@ -81,12 +81,12 @@ struct SystemMetrics {
  * @brief 推理指标
  */
 struct InferenceMetrics {
-    double inference_fps = 0.0;
-    double average_latency_ms = 0.0;
-    double max_latency_ms = 0.0;
-    std::uint64_t total_inferences = 0;
-    float success_rate = 1.0f;
-    bool metrics_available = false;
+    double inference_fps = 0.0;        // 推理帧率
+    double average_latency_ms = 0.0;   // 平均推理延迟（毫秒）
+    double max_latency_ms = 0.0;       // 最大推理延迟（毫秒）
+    std::uint64_t total_inferences = 0;  // 总推理次数
+    float success_rate = 1.0f;         // 推理成功率
+    bool metrics_available = false;    // 指标数据是否可用
 };
 
 /**
@@ -94,15 +94,15 @@ struct InferenceMetrics {
  * @brief 单路流健康状态
  */
 struct StreamHealth {
-    pipeline::StreamId stream_id = pipeline::StreamId::Invalid;
-    bool active = false;
-    std::uint32_t queue_depth = 0;
-    std::uint32_t queue_limit = 0;
-    std::uint64_t dropped_frames = 0;
-    double fps = 0.0;
-    double inference_fps = 0.0;
-    std::uint64_t person_inferences = 0;
-    std::uint64_t ppe_inferences = 0;
+    pipeline::StreamId stream_id = pipeline::StreamId::Invalid;  // 流标识
+    bool active = false;              // 流是否活跃
+    std::uint32_t queue_depth = 0;    // 队列深度
+    std::uint32_t queue_limit = 0;    // 队列上限
+    std::uint64_t dropped_frames = 0;  // 丢弃帧数
+    double fps = 0.0;                 // 帧率
+    double inference_fps = 0.0;       // 推理帧率
+    std::uint64_t person_inferences = 0;  // Person 推理次数
+    std::uint64_t ppe_inferences = 0;     // PPE 推理次数
 };
 
 /**
@@ -110,14 +110,14 @@ struct StreamHealth {
  * @brief 健康报告
  */
 struct HealthReport {
-    HealthStatus overall;
-    SystemMetrics system;
-    InferenceMetrics inference;
-    std::array<StreamHealth, 6> streams;  // 6 路流
-    std::string details_json;
-    std::int64_t timestamp_ms = 0;
+    HealthStatus overall;                        // 整体健康状态
+    SystemMetrics system;                        // 系统指标
+    InferenceMetrics inference;                  // 推理指标
+    std::array<StreamHealth, 6> streams;         // 6 路流的健康状态
+    std::string details_json;                    // 详细信息的 JSON 格式
+    std::int64_t timestamp_ms = 0;               // 报告时间戳
 
-    std::string toString() const;
+    std::string toString() const;  // 转换为可读字符串
 };
 
 /**
@@ -186,9 +186,9 @@ public:
 
     /**
      * @brief 获取上次健康报告
-     * @return 健康报告引用
+     * @return 健康报告快照
      */
-    const HealthReport& lastReport() const {
+    HealthReport lastReport() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return last_report_;
     }
@@ -215,19 +215,32 @@ public:
         double latency_critical_ms = 500.0;
         float success_rate_warning = 0.8f;
         float success_rate_critical = 0.5f;
+        double stream_drop_rate_warning_fps = 1.0;
+        double stream_drop_rate_critical_fps = 5.0;
+        std::int64_t stream_drop_rate_min_window_ms = 1000;
     };
 
     const Thresholds& thresholds() const { return thresholds_; }
     Thresholds& thresholds() { return thresholds_; }
 
 private:
+    struct StreamDropRateState {
+        std::uint64_t dropped_frames = 0;
+        std::int64_t timestamp_ms = 0;
+        bool initialized = false;
+    };
+
     HealthStatus evaluateHealth();
     void emitAlert(HealthLevel level, const std::string& message);
+    double updateStreamDropRate(std::size_t index,
+                                std::uint64_t dropped_frames,
+                                std::int64_t now_ms);
 
     mutable std::mutex mutex_;
     SystemMetrics system_metrics_;
     InferenceMetrics inference_metrics_;
     std::array<StreamHealth, 6> streams_{};
+    std::array<StreamDropRateState, 6> stream_drop_rate_states_{};
     HealthReport last_report_{};
     Thresholds thresholds_{};
     std::function<void(HealthLevel, const std::string&)> alert_callback_;

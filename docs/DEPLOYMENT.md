@@ -322,7 +322,7 @@ systemctl stop rk_video_ai.service 2>/dev/null || true
 tar -xzf /userdata/rk3568_inspection_terminal-debian11.tar.gz -C /userdata
 
 cd /userdata/rk3568_inspection_terminal
-./scripts/install_board_services.sh
+./scripts/board/install_board_services.sh
 ```
 
 安装脚本会：
@@ -334,7 +334,7 @@ cd /userdata/rk3568_inspection_terminal
 ### 6.5 启动服务
 
 ```bash
-./scripts/start_board_services.sh
+./start_all.sh
 ```
 
 ### 6.6 开机自动启动（可选）

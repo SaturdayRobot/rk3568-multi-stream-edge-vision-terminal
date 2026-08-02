@@ -122,11 +122,11 @@ void MonitorWindow::drawDashboard(QPainter& p, const QRectF& r) {
                 QColor(255, 119, 119), px);
 
     y += card_h + gap;
-    const double stream_h = px(330);
+    const double stream_h = px(360);
     drawStreamLatency(p, QRectF(margin, y, c.width() - margin * 2, stream_h), px);
 
     y += stream_h + gap;
-    const double mid_h = px(292);
+    const double mid_h = px(330);
     drawLatencyAndScheduler(p, QRectF(margin, y, c.width() - margin * 2, mid_h), px);
 
     y += mid_h + gap;
@@ -151,31 +151,40 @@ void MonitorWindow::drawHeader(QPainter& p, const QRectF& rect,
     p.setBrush(QColor(17, 24, 38));
     p.drawRoundedRect(rect, px(16), px(16));
 
+    const QRectF chip(rect.right() - px(470), rect.top() + px(18), px(430), px(76));
+    const double title_width = std::max(px(360), chip.left() - rect.left() - px(48));
+
     setFontPx(p, static_cast<int>(px(42)), true);
     p.setPen(QColor(235, 244, 255));
-    p.drawText(QRectF(rect.left() + px(24), rect.top() + px(16), rect.width() * 0.62, px(48)),
+    p.drawText(QRectF(rect.left() + px(24), rect.top() + px(16), title_width, px(48)),
                Qt::AlignLeft | Qt::AlignVCenter,
                QStringLiteral("RK3568 六路 AI 监控"));
 
     setFontPx(p, static_cast<int>(px(24)));
     p.setPen(QColor(132, 148, 171));
-    p.drawText(QRectF(rect.left() + px(26), rect.top() + px(68), rect.width() * 0.58, px(30)),
+    p.drawText(QRectF(rect.left() + px(26), rect.top() + px(68), title_width, px(30)),
                Qt::AlignLeft | Qt::AlignVCenter,
                QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
 
-    const QRectF chip(rect.right() - px(300), rect.top() + px(26), px(260), px(58));
     p.setBrush(QColor(25, 35, 54));
     p.setPen(QPen(healthColor(), px(2)));
-    p.drawRoundedRect(chip, px(24), px(24));
+    p.drawRoundedRect(chip, px(22), px(22));
     p.setBrush(healthColor());
     p.setPen(Qt::NoPen);
-    p.drawEllipse(QRectF(chip.left() + px(18), chip.center().y() - px(8), px(16), px(16)));
-    setFontPx(p, static_cast<int>(px(24)), true);
+    p.drawEllipse(QRectF(chip.left() + px(18), chip.top() + px(18), px(16), px(16)));
+    setFontPx(p, static_cast<int>(px(23)), true);
     p.setPen(QColor(232, 239, 248));
     const QString level = metrics_.text(QStringLiteral("health_message"), QStringLiteral("waiting metrics"));
-    p.drawText(QRectF(chip.left() + px(44), chip.top(), chip.width() - px(58), chip.height()),
+    p.drawText(QRectF(chip.left() + px(44), chip.top() + px(7), chip.width() - px(58), px(30)),
                Qt::AlignLeft | Qt::AlignVCenter,
-               level.left(18));
+               level.left(28));
+
+    const QString detail = metrics_.healthIssueSummary(2);
+    setFontPx(p, static_cast<int>(px(15)));
+    p.setPen(QColor(178, 192, 214));
+    p.drawText(QRectF(chip.left() + px(44), chip.top() + px(40), chip.width() - px(58), px(24)),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               detail);
 }
 
 void MonitorWindow::drawCardBase(QPainter& p, const QRectF& rect, const QString& title,
@@ -243,22 +252,32 @@ void MonitorWindow::drawStreamLatency(QPainter& p, const QRectF& rect,
         p.setBrush(online ? QColor(75, 222, 147) : QColor(255, 95, 95));
         p.drawEllipse(QRectF(tile.left() + px(14), tile.top() + px(17), px(12), px(12)));
 
-        setFontPx(p, static_cast<int>(px(22)), true);
+        setFontPx(p, static_cast<int>(px(21)), true);
         p.setPen(QColor(220, 231, 244));
         p.drawText(QRectF(tile.left() + px(34), tile.top() + px(9),
-                          tile.width() - px(48), px(28)),
+                          tile.width() - px(48), px(26)),
                    Qt::AlignLeft | Qt::AlignVCenter,
                    names[i]);
 
-        setFontPx(p, static_cast<int>(px(42)), true);
+        setFontPx(p, static_cast<int>(px(has_latency ? 34 : 32)), true);
         p.setPen(has_latency ? QColor(90, 207, 255) : QColor(118, 132, 154));
         const QString latency_text = has_latency
             ? formatNumber(metrics_.streamLatencyMs(i), 1, " ms")
             : QStringLiteral("-- ms");
-        p.drawText(QRectF(tile.left() + px(18), tile.top() + px(42),
-                          tile.width() - px(36), px(50)),
+        p.drawText(QRectF(tile.left() + px(18), tile.top() + px(36),
+                          tile.width() - px(36), px(40)),
                    Qt::AlignLeft | Qt::AlignVCenter,
                    latency_text);
+        if (!has_latency) {
+            setFontPx(p, static_cast<int>(px(17)), false);
+            p.setPen(QColor(168, 181, 202));
+            p.drawText(QRectF(tile.left() + px(92), tile.top() + px(43),
+                              tile.width() - px(110), px(24)),
+                       Qt::AlignLeft | Qt::AlignVCenter,
+                       online
+                           ? QStringLiteral("waiting e2e")
+                           : QStringLiteral("no frame"));
+        }
     }
 }
 
@@ -270,12 +289,11 @@ void MonitorWindow::drawLatencyAndScheduler(QPainter& p, const QRectF& rect,
     const QRectF right(left.right() + px(22), left.top(),
                        rect.right() - left.right() - px(40), left.height());
 
-    const QStringList labels = {QStringLiteral("T1-T0"), QStringLiteral("T2-T0/1"),
-                                QStringLiteral("T3-T2"), QStringLiteral("T3-T0"),
-                                QStringLiteral("T4-T3"), QStringLiteral("T4-T0")};
-    const QStringList bases = {QStringLiteral("source_enc"),
-                               QStringLiteral("net_dec"),
-                               QStringLiteral("dec_to_select"),
+    const QStringList labels = {QStringLiteral("T3-T2 解码选帧"),
+                                QStringLiteral("T3-T0 采集选帧"),
+                                QStringLiteral("T4-T3 选帧编码"),
+                                QStringLiteral("T4-T0 总端到端")};
+    const QStringList bases = {QStringLiteral("dec_to_select"),
                                QStringLiteral("capture_to_select"),
                                QStringLiteral("select_to_render"),
                                QStringLiteral("total_e2e")};
@@ -284,15 +302,35 @@ void MonitorWindow::drawLatencyAndScheduler(QPainter& p, const QRectF& rect,
         max_bar = std::max(max_bar, metrics_.value(base + QStringLiteral("_max_ms")) * 1.15);
     }
     max_bar = clampValue(max_bar, 50.0, 500.0);
-    setFontPx(p, static_cast<int>(px(19)));
+    const double phase_w = px(152);
+    const double summary_w = px(162);
+    const double bar_left = left.left() + phase_w + px(10);
+    const double summary_left = left.right() - summary_w;
+    const double bar_w = std::max(px(120), summary_left - bar_left - px(14));
+
+    setFontPx(p, static_cast<int>(px(15)), true);
+    p.setPen(QColor(116, 132, 154));
+    p.drawText(QRectF(left.left(), left.top(), phase_w, px(22)),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("阶段"));
+    p.drawText(QRectF(bar_left, left.top(), bar_w, px(22)),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("平均延迟条"));
+    p.drawText(QRectF(summary_left, left.top(), summary_w, px(22)),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("平均ms / 最大ms / 样本"));
+
     for (int i = 0; i < labels.size(); ++i) {
-        const double y = left.top() + i * px(35);
+        const double y = left.top() + px(28) + i * px(32);
         const QString base = bases[i];
         const double value = metrics_.value(base + QStringLiteral("_avg_ms"));
         const bool present = metrics_.latencyPresent(base);
+        setFontPx(p, static_cast<int>(px(16)), true);
         p.setPen(QColor(154, 169, 190));
-        p.drawText(QRectF(left.left(), y, px(108), px(26)), Qt::AlignLeft | Qt::AlignVCenter, labels[i]);
-        const QRectF bar(left.left() + px(116), y + px(7), left.width() - px(338), px(13));
+        p.drawText(QRectF(left.left(), y, phase_w, px(24)),
+                   Qt::AlignLeft | Qt::AlignVCenter,
+                   labels[i]);
+        const QRectF bar(bar_left, y + px(7), bar_w, px(12));
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(33, 45, 65));
         p.drawRoundedRect(bar, px(7), px(7));
@@ -300,8 +338,9 @@ void MonitorWindow::drawLatencyAndScheduler(QPainter& p, const QRectF& rect,
                            : QColor(65, 72, 86));
         const double filled = present ? clampValue(value / max_bar, 0.0, 1.0) * bar.width() : 0.0;
         p.drawRoundedRect(QRectF(bar.left(), bar.top(), filled, bar.height()), px(7), px(7));
+        setFontPx(p, static_cast<int>(px(16)));
         p.setPen(QColor(225, 233, 242));
-        p.drawText(QRectF(bar.right() + px(12), y, px(202), px(26)),
+        p.drawText(QRectF(summary_left, y, summary_w, px(24)),
                    Qt::AlignLeft | Qt::AlignVCenter,
                    metrics_.latencySummary(base));
     }
@@ -310,35 +349,36 @@ void MonitorWindow::drawLatencyAndScheduler(QPainter& p, const QRectF& rect,
     p.setPen(QColor(158, 176, 205));
     p.drawText(QRectF(right.left(), right.top(), right.width(), px(32)),
                Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("Scheduler"));
+               QStringLiteral("调度器"));
 
     const double depth = metrics_.value(QStringLiteral("scheduler_depth"));
     const double capacity = metrics_.value(QStringLiteral("scheduler_capacity"));
-    const double utilization = capacity > 0.0
+    const double queue_occupancy = capacity > 0.0
         ? clampValue(100.0 * depth / capacity, 0.0, 100.0)
-        : metrics_.value(QStringLiteral("scheduler_utilization"));
-    const QRectF util_bar(right.left(), right.top() + px(44), right.width(), px(22));
+        : 0.0;
+    const double scheduler_cost = metrics_.value(QStringLiteral("scheduler_utilization"));
+    const QRectF util_bar(right.left(), right.top() + px(44), right.width(), px(20));
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(33, 45, 65));
     p.drawRoundedRect(util_bar, px(11), px(11));
-    p.setBrush(utilization >= 90.0 ? QColor(255, 119, 119) : QColor(90, 207, 255));
+    p.setBrush(queue_occupancy >= 90.0 ? QColor(255, 119, 119) : QColor(90, 207, 255));
     p.drawRoundedRect(QRectF(util_bar.left(), util_bar.top(),
-                             util_bar.width() * clampValue(utilization / 100.0, 0.0, 1.0),
+                             util_bar.width() * clampValue(queue_occupancy / 100.0, 0.0, 1.0),
                              util_bar.height()),
                       px(11), px(11));
-    setFontPx(p, static_cast<int>(px(18)));
+    setFontPx(p, static_cast<int>(px(19)));
     p.setPen(QColor(200, 213, 231));
-    p.drawText(QRectF(right.left(), right.top() + px(72), right.width(), px(24)),
+    p.drawText(QRectF(right.left(), right.top() + px(70), right.width(), px(24)),
                Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("depth %1/%2  utilization %3")
+               QStringLiteral("队列 %1/%2   占用 %3")
                    .arg(formatInt(depth))
                    .arg(formatInt(capacity))
-                   .arg(formatNumber(utilization, 1, "%")));
+                   .arg(formatNumber(queue_occupancy, 1, "%")));
 
-    const double stat_gap = px(12);
+    const double stat_gap = px(10);
     const double stat_w = (right.width() - stat_gap) / 2.0;
-    const double stat_h = px(62);
-    const double stat_top = right.top() + px(106);
+    const double stat_h = px(50);
+    const double stat_top = right.top() + px(102);
     drawSchedulerStat(p, QRectF(right.left(), stat_top, stat_w, stat_h),
                       QStringLiteral("accepted"),
                       formatInt(metrics_.value(QStringLiteral("scheduler_accepted"))),
@@ -348,22 +388,30 @@ void MonitorWindow::drawLatencyAndScheduler(QPainter& p, const QRectF& rect,
                       formatInt(metrics_.value(QStringLiteral("scheduler_taken"))),
                       QColor(88, 230, 171), px);
     drawSchedulerStat(p, QRectF(right.left(), stat_top + stat_h + stat_gap, stat_w, stat_h),
-                      QStringLiteral("drop/replaced"),
-                      formatInt(metrics_.schedulerDiscarded()),
+                      QStringLiteral("刷新替换"),
+                      formatInt(metrics_.value(QStringLiteral("scheduler_replaced"))),
                       QColor(255, 184, 77), px);
     drawSchedulerStat(p, QRectF(right.left() + stat_w + stat_gap,
                                 stat_top + stat_h + stat_gap, stat_w, stat_h),
-                      QStringLiteral("reject"),
-                      formatInt(metrics_.schedulerRejects()),
+                      QStringLiteral("拒绝/过期"),
+                      formatInt(metrics_.schedulerRejects() + metrics_.schedulerDiscarded()),
                       QColor(255, 119, 119), px);
 
-    setFontPx(p, static_cast<int>(px(18)));
+    const QRectF footer_left(right.left(), right.bottom() - px(34), stat_w, px(30));
+    const QRectF footer_right(right.left() + stat_w + stat_gap, footer_left.top(), stat_w, footer_left.height());
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(14, 21, 34));
+    p.drawRoundedRect(footer_left, px(8), px(8));
+    p.drawRoundedRect(footer_right, px(8), px(8));
+    setFontPx(p, static_cast<int>(px(17)));
     p.setPen(QColor(154, 169, 190));
-    p.drawText(QRectF(right.left(), right.bottom() - px(26), right.width(), px(22)),
+    p.drawText(footer_left.adjusted(px(10), 0, -px(10), 0),
                Qt::AlignLeft | Qt::AlignVCenter,
-               QStringLiteral("调度丢弃率 %1  pub reject %2")
-                   .arg(formatNumber(metrics_.schedulerDiscardPercent(), 2, "%"))
-                   .arg(formatInt(metrics_.value(QStringLiteral("npu_worker_publish_rejections")))));
+               QStringLiteral("异常丢弃 %1").arg(formatNumber(metrics_.schedulerDiscardPercent(), 2, "%")));
+    p.drawText(footer_right.adjusted(px(10), 0, -px(10), 0),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QStringLiteral("调度估计 %1")
+                   .arg(formatNumber(scheduler_cost, 1, "%")));
 }
 
 void MonitorWindow::drawSchedulerStat(QPainter& p, const QRectF& rect, const QString& label,
@@ -372,14 +420,14 @@ void MonitorWindow::drawSchedulerStat(QPainter& p, const QRectF& rect, const QSt
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(14, 21, 34));
     p.drawRoundedRect(rect, px(9), px(9));
-    setFontPx(p, static_cast<int>(px(16)));
+    setFontPx(p, static_cast<int>(px(15)));
     p.setPen(QColor(139, 154, 178));
-    p.drawText(QRectF(rect.left() + px(10), rect.top() + px(6), rect.width() - px(20), px(20)),
+    p.drawText(QRectF(rect.left() + px(10), rect.top() + px(5), rect.width() - px(20), px(17)),
                Qt::AlignLeft | Qt::AlignVCenter,
                label);
-    setFontPx(p, static_cast<int>(px(27)), true);
+    setFontPx(p, static_cast<int>(px(24)), true);
     p.setPen(color);
-    p.drawText(QRectF(rect.left() + px(10), rect.top() + px(27), rect.width() - px(20), px(30)),
+    p.drawText(QRectF(rect.left() + px(10), rect.top() + px(22), rect.width() - px(20), px(26)),
                Qt::AlignLeft | Qt::AlignVCenter,
                value);
 }

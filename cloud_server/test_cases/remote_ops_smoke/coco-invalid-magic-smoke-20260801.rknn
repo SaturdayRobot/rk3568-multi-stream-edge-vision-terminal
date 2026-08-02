@@ -1,0 +1,3 @@
+NOT_RKNN
+This is an intentionally invalid RKNN smoke-test payload.
+It is for upload and rejection-path testing only.

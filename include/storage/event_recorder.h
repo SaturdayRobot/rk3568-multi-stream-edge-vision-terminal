@@ -13,11 +13,14 @@
 #include <unordered_map> // 哈希表，用于每个事件类型的检测历史
 #include <vector>       // 动态数组，用于编解码头信息
 
-#include "pipeline/bounded_queue.hpp"  // 有界丢旧队列，用于编码包的生产-消费模型
+#include "core/bounded_queue.hpp"  // 有界丢旧队列，用于编码包的生产-消费模型
 #include "storage/recorder_lifecycle_state.hpp"
-#include "utils/fixed_ring_buffer.hpp" // 不扩容的固定环形池
+#include "core/fixed_ring_buffer.hpp" // 不扩容的固定环形池
+#include "storage/recording_metadata.h"
 
 namespace recording {
+
+class RecordingUploader;
 
 // ============================================================================
 // EventType 枚举 —— 系统支持的事件类型
@@ -96,20 +99,6 @@ struct RecorderConfig {
 };
 
 // ============================================================================
-// RecordingMetadata 结构体 —— 录制片段的元数据
-// 在录制完成后生成，用于回调通知和数据库记录
-// ============================================================================
-struct RecordingMetadata {
-    std::string file_path;          // 录像文件的完整路径
-    std::string event_types;        // 该片段包含的事件类型，以逗号分隔（如 "Person,Fire"）
-    int64_t start_real_ms = 0;      // 片段开始时刻的真实时间毫秒值
-    int64_t end_real_ms = 0;        // 片段结束时刻的真实时间毫秒值
-    int64_t trigger_real_ms = 0;    // 触发事件的真实时间毫秒值
-    uint64_t file_size_bytes = 0;   // 文件大小（字节）
-    bool complete = false;          // 录制是否成功完成（true=完整写入并重命名，false=异常中断）
-};
-
-// ============================================================================
 // EventRecorder 类 —— 事件驱动的视频录制器
 //
 // 核心功能：
@@ -160,6 +149,10 @@ public:
                          int64_t capture_real_ms, int camera_id);
     // 设置录像完成回调，每次片段结束时回调（在录制线程中调用，注意线程安全）
     void setCompletionCallback(CompletionCallback callback);
+
+    // ---- 上传器配置 ----
+    void setUploader(std::shared_ptr<RecordingUploader> uploader);
+    std::shared_ptr<RecordingUploader> getUploader() const { return uploader_; }
 
     // 获取队列丢弃的编码包数量（用于监控队列溢出情况）
     uint64_t droppedPackets() const { return packet_queue_.dropCount(); }
@@ -224,6 +217,7 @@ private:
     RecorderLifecycleState<EventType> lifecycle_;        // stop/start 边界统一清理录像状态
     std::unique_ptr<Muxer> muxer_;                       // FFmpeg MP4 复用器实例（独占所有权）
     CompletionCallback completion_callback_;              // 录制完成回调函数
+    std::shared_ptr<RecordingUploader> uploader_;        // 录制上传器（可选）
 };
 
 }  // namespace recording

@@ -20,17 +20,19 @@
 ### 1.2 板端服务验收
 
 ```bash
-# 服务状态
-systemctl status mosquitto rkaiq_3A rk_video_ai --no-pager
+# 一键状态和端到端健康探测
+cd /userdata/rk3568_inspection_terminal
+./start_all.sh status
+./scripts/board/health_probe.sh
 
 # 硬件状态
-/userdata/rk3568_inspection_terminal/scripts/board_hardware_status.sh
+/userdata/rk3568_inspection_terminal/scripts/board/board_hardware_status.sh
 ```
 
 ### 1.3 启动日志检查
 
 ```bash
-journalctl -u rk_video_ai.service -f |
+tail -f /tmp/rk3568_app_live.log |
   grep -E 'RuntimeStats|Metrics|FrameSync|Thermal|EventRecorder|reconnect'
 ```
 
@@ -79,17 +81,19 @@ ffprobe -v error -select_streams v:0 \
   /userdata/rk3568_inspection_terminal/data/records/<FILE>.mp4
 ```
 
-### 1.7 SQLite 与 MQTT 验收
+### 1.7 MQTT 与云端录像上传验收
 
 ```bash
-# SQLite 数据库
-find /userdata/rk3568_inspection_terminal/data/sqlite -name '*.db' -type f
-sqlite3 \
-  /userdata/rk3568_inspection_terminal/data/sqlite/edge_data_$(date +%Y%m%d).db \
-  '.tables'
-
 # MQTT 消息
 mosquitto_sub -h 127.0.0.1 -t 'rk3568/#' -v
+
+# 云端上传默认关闭；仅在服务端已配置设备 HMAC 密钥后启用。
+grep -A12 '^\[record_upload\]' \
+  /userdata/rk3568_inspection_terminal/config/sensors.ini
+
+# 云端健康检查和录像目录（WSL/服务器侧）
+curl -fsS http://127.0.0.1:5000/api/healthz
+find /path/to/RK3568_workspace/cloud_server/data/recordings -maxdepth 3 -type f
 ```
 
 ## 2. 运行指标说明
@@ -132,7 +136,7 @@ mosquitto_sub -h 127.0.0.1 -t 'rk3568/#' -v
 |------|------|----------|
 | `scheduler.taken` | 调度器接受的任务数 | - |
 | `scheduler.rejected` | 调度器拒绝的任务数 | 0 |
-| `scheduler.utilization` | NPU 利用率 | <80% |
+| `scheduler.utilization` | 应用侧 NPU worker 最近 1 秒忙碌占比，不等同于 devfreq NPU 占用率 | <80% |
 | `result_store.published` | 发布到 ResultStore 的结果数 | - |
 
 ### 2.4 六路流指标
@@ -149,9 +153,10 @@ mosquitto_sub -h 127.0.0.1 -t 'rk3568/#' -v
 
 ## 3. 监控方案
 
-### 3.1 MetricsCollector 指标收集
+### 3.1 RuntimeMonitor 指标收集
 
-MetricsCollector 是应用级指标的中央出口，每 5 秒收集并输出到：
+RuntimeMonitor 是应用级指标的唯一采集与 JSON 组装出口，每 1 秒刷新文件；
+`MetricsFileWriter` 只负责原子落盘，不维护第二套统计状态。每 5 秒输出一次重日志：
 - 日志：`[RuntimeStats]` 格式
 - 文件：`/tmp/rk3568_app_metrics.json`
 
@@ -214,7 +219,7 @@ HealthSupervisor 执行多维度健康检查：
 ### 3.3 board_hardware_status.sh 综合监控脚本
 
 ```bash
-/userdata/rk3568_inspection_terminal/scripts/board_hardware_status.sh
+/userdata/rk3568_inspection_terminal/scripts/board/board_hardware_status.sh
 ```
 
 输出内容：
@@ -285,7 +290,27 @@ ss -lunp | grep ':8189\b'
 
 确认 `8889/TCP` 和 `8189/UDP` 可达，并检查 `webrtcAdditionalHosts` 配置。
 
-### 4.5 主程序异常退出
+### 4.5 MQTT 一直重连或 pending_upload 增长
+
+```bash
+cd /userdata/rk3568_inspection_terminal
+./scripts/board/health_probe.sh
+systemctl status mosquitto.service --no-pager
+nc -z -w 2 127.0.0.1 1883
+```
+
+当前配置启用 `mqtt.disable_when_local_broker_missing=true`。如果本地 Mosquitto 未安装或未监听，
+程序会禁用本次上传线程并在 RuntimeStats 中输出
+`mqtt.disabled_due_missing_local_broker=true`；安装并启动 `mosquitto.service` 后，重启程序即可恢复上报。
+
+板端无法直连公网时，可通过主机 VPN 代理安装依赖：
+
+```bash
+cd /userdata/rk3568_inspection_terminal
+RK3568_APT_PROXY=http://192.168.137.1:7890 ./scripts/board/install_board_services.sh
+```
+
+### 4.6 主程序异常退出
 
 ```bash
 # 检查服务状态
@@ -298,7 +323,7 @@ journalctl -u rk_video_ai.service -b -n 200 --no-pager
 coredumpctl list rk3568_inspection_terminal
 ```
 
-### 4.6 动态库缺失
+### 4.7 动态库缺失
 
 ```bash
 export LD_LIBRARY_PATH=/userdata/rk3568_inspection_terminal/lib:$LD_LIBRARY_PATH
@@ -308,7 +333,18 @@ ldd /userdata/rk3568_inspection_terminal/bin/rk3568_inspection_terminal |
 
 处理方法：重新部署完整 tar 包。
 
-### 4.7 录像占用过大
+### 4.8 IMX415 画面很暗或偏色
+
+```bash
+test -f /etc/iqfiles/imx415_CMK-OT1522-FG3_CS-P1150-IRC-8M-FAU.json
+systemctl status rkaiq_3A.service --no-pager
+v4l2-ctl -d /dev/video0 --get-ctrl exposure,analogue_gain
+```
+
+`analogue_gain=0` 且曝光打满时，通常是 IQ/3A 未生效。部署包已包含 IMX415 IQ 文件，
+`./start_all.sh` 和安装脚本会自动补到 `/etc/iqfiles/`。如果画面只是偏冷或偏灰，需要基于实拍样张继续做 IQ/AWB 调整，不能通过降低画质参数规避。
+
+### 4.9 录像占用过大
 
 ```bash
 # 检查录像大小
@@ -332,7 +368,7 @@ find /userdata/rk3568_inspection_terminal/data/records \
 7. 运行安装脚本并重新启动
 8. 完成验收
 
-**注意**：数据目录不会包含在部署 tar 包内，正常覆盖安装不会删除已有录像和 SQLite 数据。
+**注意**：数据目录不会包含在部署 tar 包内，正常覆盖安装不会删除已有录像或已排队的上传文件。
 
 ### 5.2 回滚
 
@@ -348,10 +384,10 @@ systemctl start rk_video_ai.service
 
 ```bash
 cd /userdata/rk3568_inspection_terminal
-./scripts/clean_board_install.sh
+./scripts/board/clean_board_install.sh
 ```
 
-**警告**：清理脚本会删除整个安装目录，包括录像和 SQLite 数据。执行前必须先备份。
+**警告**：清理脚本会删除整个安装目录，包括录像和旧版数据。执行前必须先备份。
 
 ## 6. 日常运维检查
 
@@ -370,7 +406,9 @@ mosquitto_sub -h 127.0.0.1 -t 'devices/+/ota/#' -v
 
 ```bash
 # 服务状态
-systemctl status rk_video_ai mosquitto --no-pager
+cd /userdata/rk3568_inspection_terminal
+./start_all.sh status
+./scripts/board/health_probe.sh
 
 # 最近日志
 journalctl -u rk_video_ai.service -b -n 200 --no-pager
@@ -379,6 +417,17 @@ journalctl -u rk_video_ai.service -b -n 200 --no-pager
 find /userdata/rk3568_inspection_terminal/diagnostics \
   -maxdepth 1 -type f -printf '%TY-%Tm-%Td %TH:%TM %s %p\n'
 ```
+
+### 6.3 长时间稳定性采样
+
+```bash
+cd /userdata/rk3568_inspection_terminal
+nohup ./scripts/board/stability_watch.sh 86400 300 \
+  > /tmp/rk3568_stability_watch.log 2>&1 &
+```
+
+采样目录默认在 `data/stability/<run_id>/`。每次采样保存健康探测、运行 JSON、进程内存、
+磁盘、负载和 IMX415 曝光/增益。24/72 小时结论必须基于这些文件或等价监控证据，不能只凭短跑日志判定。
 
 ## 7. 相关文档
 

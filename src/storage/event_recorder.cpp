@@ -1,4 +1,5 @@
 #include "storage/event_recorder.h"
+#include "storage/recording_uploader.h"
 
 #include <algorithm>    // std::max, std::count, std::sort
 #include <chrono>       // 系统时钟和高精度计时
@@ -18,7 +19,7 @@ extern "C" {
 #include <libavutil/opt.h>        // av_dict_set 字典选项设置
 }
 
-#include "utils/thread_runtime.h" // 线程运行时配置（设置线程名称和调度策略）
+#include "platform/runtime/thread_runtime.h" // 线程运行时配置（设置线程名称和调度策略）
 
 namespace recording {
 namespace {
@@ -360,6 +361,13 @@ void EventRecorder::setCompletionCallback(CompletionCallback callback) {
     completion_callback_ = std::move(callback); // 移动语义，避免不必要的拷贝
 }
 
+// 设置录制上传器
+// 参数 uploader: 上传器智能指针，nullptr 表示禁用上传
+void EventRecorder::setUploader(std::shared_ptr<RecordingUploader> uploader) {
+    std::lock_guard<std::mutex> lock(event_mutex_);
+    uploader_ = uploader;
+}
+
 // ============================================================================
 // 工作线程主循环
 //
@@ -445,6 +453,7 @@ void EventRecorder::processEvent(const Event& event) {
         lifecycle_.trigger_mono_ns = event.capture_mono_ns; // 触发时刻（单调时钟纳秒）
         lifecycle_.trigger_real_ms =
             event.capture_real_ms > 0 ? event.capture_real_ms : nowRealMs();
+        lifecycle_.trigger_camera_id = event.camera_id;
         const int max_clip_seconds = std::max(
             std::max(1, config_.post_seconds), config_.max_clip_seconds);
         lifecycle_.clip_limit_mono_ns = event.capture_mono_ns +
@@ -532,19 +541,29 @@ void EventRecorder::finishRecording(bool complete) {
     RecordingMetadata metadata;
     metadata.file_path = renamed ? lifecycle_.final_path : temp_path;
     metadata.event_types = joinTypes(lifecycle_.event_types, ",");
+    metadata.camera_id = lifecycle_.trigger_camera_id;
     metadata.start_real_ms = lifecycle_.clip_start_real_ms;
     metadata.end_real_ms = nowRealMs();                      // 片段结束时间（当前时刻）
     metadata.trigger_real_ms = lifecycle_.trigger_real_ms;
     metadata.complete = renamed;                             // 是否成功完成
     std::error_code error;
     metadata.file_size_bytes = std::filesystem::file_size(metadata.file_path, error); // 文件大小
-    // 取出回调并调用（在锁外调用，避免回调中死锁）
+
+    // 取出回调和上传器（在锁外调用，避免回调中死锁）
     CompletionCallback callback;
+    std::shared_ptr<RecordingUploader> uploader;
     {
         std::lock_guard<std::mutex> lock(event_mutex_);
         callback = completion_callback_;
+        uploader = uploader_;
     }
+
     if (callback) callback(metadata); // 触发录制完成回调
+
+    // 异步上传到云端（仅上传完整录制的文件）
+    if (uploader && renamed) {
+        uploader->uploadAsync(metadata, metadata.file_path);
+    }
 
     lifecycle_.recording = false;
     // 溢出或写入失败时保持事件状态，等待从下一个 IDR 帧重试录制

@@ -383,4 +383,3 @@ find /userdata/rk3568_inspection_terminal/diagnostics \
 - [ARCHITECTURE.md](ARCHITECTURE.md) - 系统架构详解
 - [DEPLOYMENT.md](DEPLOYMENT.md) - 完整部署手册
 - [OPERATION.md](OPERATION.md) - 运维与监控
-- [REMOTE_OTA_MANAGEMENT_PLAN.md](REMOTE_OTA_MANAGEMENT_PLAN.md) - 远程 OTA 管理计划

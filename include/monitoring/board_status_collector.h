@@ -1,3 +1,16 @@
+/**
+ * @file board_status_collector.h
+ * @brief 板卡状态采集器
+ *
+ * 负责定期采集嵌入式板卡（RK3568）的各项运行状态指标：
+ *   1. CPU 温度：读取 /sys/class/thermal/thermal_zonex/temp
+ *   2. CPU 使用率：通过 /proc/stat 差值计算
+ *   3. 内存使用率：通过 /proc/meminfo 计算
+ *   4. 磁盘使用率：通过 statvfs() 获取
+ *   5. 网络状态：遍历 /sys/class/net/ 接口状态
+ *   6. 摄像头状态：通过帧数增量判断在线状态
+ */
+
 #pragma once
 
 #include <cstdint>   // 定宽整数类型（uint64_t, int64_t）
@@ -21,6 +34,9 @@ struct BoardStatusSnapshot {
     double cpu_temperature_c = -1.0;          // CPU 温度（摄氏度），-1.0 表示读取失败或未采集
     double cpu_usage_percent = 0.0;           // CPU 使用率（百分比 0.0~100.0），通过 /proc/stat 差值计算
     double memory_usage_percent = 0.0;        // 内存使用率（百分比 0.0~100.0），通过 /proc/meminfo 差值计算
+    uint64_t memory_total_bytes = 0;           // 系统物理内存总量
+    uint64_t memory_available_bytes = 0;       // 系统当前可用内存
+    uint64_t memory_used_bytes = 0;            // total - available
     bool process_status_available = false;    // /proc/self/status 是否读取成功
     uint64_t process_rss_kb = 0;              // 进程当前 RSS
     uint64_t process_hwm_kb = 0;              // 进程 RSS 高水位

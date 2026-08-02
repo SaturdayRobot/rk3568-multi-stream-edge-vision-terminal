@@ -4,24 +4,31 @@ After=network.target mosquitto.service
 Wants=mosquitto.service
 
 [Service]
-Type=notify
+Type=simple
 User=saturday
 Group=saturday
 WorkingDirectory=/home/saturday/RK3568_workspace/cloud_server
 Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=-/etc/default/ota-cloud
 ExecStartPre=/bin/sleep 2
-ExecStart=/usr/bin/gunicorn \
-    --config config/gunicorn.conf.py \
+ExecStart=/usr/bin/python3 -m gunicorn \
+    --bind 127.0.0.1:5001 \
+    --workers 1 \
+    --threads 8 \
+    --timeout 300 \
+    --access-logfile logs/gunicorn_access.log \
+    --error-logfile logs/gunicorn_error.log \
+    --capture-output \
     --chdir /home/saturday/RK3568_workspace/cloud_server \
-    server:app
+    server:create_app()
 ExecReload=/bin/kill -s HUP $MAINPID
 KillMode=mixed
 TimeoutStopSec=30
 PrivateTmp=true
 Restart=on-failure
 RestartSec=5s
-StandardOutput=append:logs/gunicorn.log
-StandardError=append:logs/gunicorn_error.log
+StandardOutput=append:/home/saturday/RK3568_workspace/cloud_server/logs/gunicorn.log
+StandardError=append:/home/saturday/RK3568_workspace/cloud_server/logs/gunicorn_error.log
 
 [Install]
 WantedBy=multi-user.target

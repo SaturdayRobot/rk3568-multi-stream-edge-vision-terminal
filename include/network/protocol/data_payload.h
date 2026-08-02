@@ -29,7 +29,7 @@ namespace protocol {
 // 对 JSON 值字符串中的特殊字符进行转义。
 // 处理: ", \, \n, \r, \t
 // 注意：payload_json 调用方需自行保证 JSON 合法性，escapeJson 仅处理字符串值级转义。
-inline std::string escapeJson(const std::string& input) {
+inline std::string escapeJson(const std::string& input) {  // JSON 字符串转义
     std::string out;
     out.reserve(input.size());
     for (char ch : input) {

@@ -1,3 +1,22 @@
+/**
+ * @file board_status_collector.cpp
+ * @brief 板端硬件状态采集器实现
+ *
+ * 负责采集 RK3568 板端的各类硬件状态指标：
+ * - CPU 使用率（从 /proc/stat 计算）
+ * - 内存使用（从 /proc/meminfo 读取）
+ * - 磁盘使用（df 命令）
+ * - DMA-BUF 缓冲（从 /sys/kernel/dmabuf/heaps 读取）
+ * - CMA 内存（从 /proc/meminfo）
+ * - 网络状态（检查默认路由 /proc/net/route）
+ * - NPU 温度（从 /sys/class/thermal 读取）
+ *
+ * 设计特点：
+ * - 采集与报告分离（sample() 采集，toJson() 报告）
+ * - 使用单调时钟避免时间回跳
+ * - 异常值处理（内存为负时报告 0）
+ */
+
 #include "monitoring/board_status_collector.h"
 
 #include <cstring>
@@ -117,8 +136,6 @@ void readDmaBufStats(monitoring::BoardStatusSnapshot& result) {
         if (result.dmabuf_available) return;
     }
 
-    // 旧 Rockchip BSP 常只提供 debugfs 汇总。只解析 Total 行，避免把
-    // per-buffer inode/flags 等数字误算成字节。
     std::ifstream debugfs("/sys/kernel/debug/dma_buf/bufinfo");
     std::string line;
     while (std::getline(debugfs, line)) {
@@ -262,6 +279,9 @@ std::string BoardStatusSnapshot::toJson() const {
            << ",\"cpu_temperature_c\":" << cpu_temperature_c
            << ",\"cpu_usage_percent\":" << cpu_usage_percent
            << ",\"memory_usage_percent\":" << memory_usage_percent
+           << ",\"memory_total_bytes\":" << memory_total_bytes
+           << ",\"memory_available_bytes\":" << memory_available_bytes
+           << ",\"memory_used_bytes\":" << memory_used_bytes
            << ",\"process_memory\":{\"available\":"
            << (process_status_available ? "true" : "false")
            << ",\"rss_kb\":" << process_rss_kb
@@ -374,8 +394,15 @@ BoardStatusSnapshot BoardStatusCollector::sample(uint64_t external_frames,
         }
     }
     result.cma_available = cma_total_found && cma_free_found;
-    if (mem_total > 0)
-        result.memory_usage_percent = 100.0 * static_cast<double>(mem_total - mem_available) / mem_total;
+    if (mem_total > 0) {
+        mem_available = std::min(mem_available, mem_total);
+        result.memory_total_bytes = mem_total * 1024;
+        result.memory_available_bytes = mem_available * 1024;
+        result.memory_used_bytes =
+            result.memory_total_bytes - result.memory_available_bytes;
+        result.memory_usage_percent =
+            100.0 * static_cast<double>(mem_total - mem_available) / mem_total;
+    }
     readProcessMemory(result);
     readAllocatorHeap(result);
     readDmaBufStats(result);

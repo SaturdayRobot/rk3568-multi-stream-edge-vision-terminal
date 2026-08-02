@@ -37,8 +37,8 @@
 │                                       │                                       │ │
 │  ┌──────────────┬─────────────────────┼──────────────────────────────────┐ │ │
 │  ▼              ▼                     ▼                                   │ │ │
-│ RTSP 推流   事件录像            SQLite + MQTT 上报                        │ │ │
-│ (EncodedMedia) (EventRecorder)   (SqliteStore + MQTTUploader)             │ │ │
+│ RTSP 推流   事件录像            MQTT 上报 + 云端录像上传                  │ │ │
+│ (EncodedMedia) (EventRecorder)   (MQTTUploader + RecordingUploader)       │ │ │
 └─────────────────────────────────────────────────────────────────────────────┘
                                     │
                                     ▼
@@ -78,7 +78,7 @@ cmake -S . -B build-aarch64 \
   -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/rk3568-debian11.cmake \
   -DRK3568_SDK_ROOT=/path/to/rk3568_linux_sdk \
   -DCMAKE_BUILD_TYPE=Release \
-  -DENABLE_SQLITE=ON -DENABLE_MQTT=ON -DENABLE_REMOTE_MANAGEMENT=OFF
+  -DENABLE_MQTT=ON -DENABLE_REMOTE_MANAGEMENT=OFF
 
 cmake --build build-aarch64 -j$(nproc)
 
@@ -101,8 +101,8 @@ scp deploy/rk3568_inspection_terminal-debian11.tar.gz root@192.168.137.2:/userda
 ssh root@192.168.137.2
 tar -xzf /userdata/rk3568_inspection_terminal-debian11.tar.gz -C /userdata
 cd /userdata/rk3568_inspection_terminal
-./scripts/install_board_services.sh
-./scripts/start_board_services.sh
+./scripts/board/install_board_services.sh
+./start_all.sh
 ```
 
 ### 4. 启动流程
@@ -117,18 +117,68 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\start_all_came
 # WSL：启动 MediaMTX
 systemctl --user start rk_mediamtx.service
 
-# RK3568：启动服务
-systemctl start rk_video_ai.service
+# RK3568：一键启动视频主程序、IMX415 3A 和本地 Qt 面板
+cd /userdata/rk3568_inspection_terminal
+./start_all.sh
 ```
 
-### 5. 验收检查
+### 5. Web 管理界面使用
 
 ```bash
-# 板端服务状态
-systemctl status rk_video_ai.service --no-pager
+# WSL/服务器：启动云端控制台
+cd cloud_server
+./start.sh start
+```
+
+浏览器打开 `http://localhost:5000` 或 `http://192.168.137.1:5000`。登录后先看
+“设备态势”，确认目标设备在线且不是“仅遥测接入”；只有远程代理在线的设备才能执行配置、
+模型、标签和应用下发。
+
+“版本通道”用于把文件入库，入库不等于下发。云端会保存文件、计算 SHA256、生成 manifest，
+并在配置了 `RK3568_OTA_SIGNING_PRIVATE_KEY` 时显示 `signed`。应用和模型下发必须选择
+已签名包。
+
+| 通道 | 上传文件 | 说明 |
+|------|----------|------|
+| 模型 | `.rknn` | 单个 RKNN 模型文件，如 `yolov8n_coco_int8.rknn`、`yolov8n_sh17_ppe_int8.rknn`。下发时还要选择 `coco`、`ppe` 或 `fire` 模型类型。 |
+| 配置 | `.ini` / `.json` | 通常是 `sensors.ini`。当前配置下发主要使用“配置下发”文本框，把完整 `sensors.ini` 内容粘贴进去并填写版本号。 |
+| 应用 | `.tar.gz` | 使用 `scripts/wsl/build_ota_package.sh` 生成的 OTA 应用包；不要上传 `build_and_deploy.sh` 生成的普通部署包。 |
+| 标签 | `.txt` / `.json` | 标签文件，常用一行一个标签的 `.txt`，如 `coco_trimmed.txt`、`sh17_ppe_trimmed.txt`。 |
+
+应用 OTA 包的发布根目录必须包含：
+
+```text
+bin/rk3568_inspection_terminal
+config/sensors.ini
+scripts/board/start_all.sh
+scripts/board/health_probe.sh
+lib/
+model/
+data/                    # 必须为空，运行数据不进入版本包
+```
+
+生成并入库应用包：
+
+```bash
+scripts/wsl/build_ota_package.sh \
+  --root staging-rk3568/userdata/rk3568_inspection_terminal \
+  --version 1.1.0 \
+  --output deploy/rk3568-app-1.1.0.tar.gz
+```
+
+版本号和文件名只使用字母、数字、点、下划线和短横线，例如 `2026.08.01-r1`。
+同类型同文件名不能覆盖，发布新内容要使用新版本文件名。高风险操作需要填写不少于 8 个字符
+的原因，可填写工单号，执行结果在“命令历史”和审计中查看。
+
+### 6. 验收检查
+
+```bash
+# 板端一键健康探测
+cd /userdata/rk3568_inspection_terminal
+./scripts/board/health_probe.sh
 
 # 实时日志
-journalctl -u rk_video_ai.service -f | grep -E 'RuntimeStats|FrameSync'
+tail -f /tmp/rk3568_app_live.log | grep -E 'RuntimeStats|FrameSync'
 
 # 最终流验证
 ffprobe -v error -rtsp_transport tcp \
@@ -149,19 +199,20 @@ ffprobe -v error -rtsp_transport tcp \
 | `mosaic_stream.bitrate` | `12000000` | H.264 码率 |
 | `record.max_storage_mb` | `4096` | 录像最大容量 |
 | `watchdog.enable` | `false` | 硬件看门狗 |
+| `mqtt.disable_when_local_broker_missing` | `true` | 本地 Broker 缺失时禁用上传线程 |
 
 ## 核心组件
 
 | 组件 | 文件 | 职责 |
 |------|------|------|
-| StreamLoader | [stream_loader.cpp](src/data_collection/stream_loader.cpp) | RTSP 拉流、FFmpeg 解复用、MPP 解码 |
-| V4L2CameraPipeline | [v4l2_camera_pipeline.cpp](src/pipeline/v4l2_camera_pipeline.cpp) | IMX415 采集、DMA-BUF 导出、RKAIQ 3A |
-| FrameHub | [frame_hub.cpp](src/pipeline/frame_hub.cpp) | 六路帧同步中枢、Slot 管理、时间窗匹配 |
-| MosaicStreamPipeline | [mosaic_stream_pipeline.cpp](src/pipeline/mosaic_stream_pipeline.cpp) | RGA 2×3 合成、OSD、MPP H.264 编码 |
-| InferenceService | [inference_service.cpp](src/pipeline/inference_service.cpp) | RKNN 模型管理、推理调度、执行 |
-| InferenceScheduler | [inference_scheduler.cpp](src/pipeline/inference_scheduler.cpp) | 中央 EDF+DRR 调度、NPU 容量管理 |
-| EncodedMediaService | [encoded_media_service.cpp](src/pipeline/encoded_media_service.cpp) | RTSP 封包、推流 |
-| EventRecorder | [event_recorder.cpp](src/storage/event_recorder.cpp) | 预录/后录、环形缓冲、容量管理 |
+| StreamLoader | [stream_loader.cpp](src/video/input/stream_loader.cpp) | RTSP 拉流、FFmpeg 解复用、MPP 解码 |
+| V4L2CameraPipeline | [v4l2_camera_pipeline.cpp](src/video/input/v4l2_camera_pipeline.cpp) | IMX415 采集、DMA-BUF 导出、RKAIQ 3A |
+| FrameHub | [frame_hub.cpp](src/video/core/frame_hub.cpp) | 六路帧同步中枢、Slot 管理、时间窗匹配 |
+| MosaicStreamPipeline | [mosaic_stream_pipeline.cpp](src/video/composition/mosaic_stream_pipeline.cpp) | RGA 2×3 合成、OSD、MPP H.264 编码 |
+| InferenceService | [inference_service.cpp](src/inference/runtime/inference_service.cpp) | RKNN 模型管理、推理调度、执行 |
+| InferenceScheduler | [inference_scheduler.cpp](src/inference/scheduling/inference_scheduler.cpp) | 中央 EDF+DRR 调度、NPU 容量管理 |
+| EncodedMediaService | [encoded_media_service.cpp](src/video/output/encoded_media_service.cpp) | RTSP 封包、推流 |
+| EventRecorder | [event_recorder.cpp](src/storage/recording/event_recorder.cpp) | 预录/后录、环形缓冲、容量管理 |
 | MetricsCollector | [metrics_collector.cpp](src/monitoring/metrics_collector.cpp) | T0~T4 延迟、应用指标收集 |
 | HealthSupervisor | [health_supervisor.cpp](src/monitoring/health_supervisor.cpp) | NPU 温控、内存、队列深度监控 |
 
@@ -173,9 +224,11 @@ ffprobe -v error -rtsp_transport tcp \
 | [DEPLOYMENT.md](docs/DEPLOYMENT.md) | 完整部署手册（网络、编译、配置、启动） |
 | [OPERATION.md](docs/OPERATION.md) | 运维与监控（验收、指标、故障处理） |
 | [REMOTE_MANAGEMENT.md](docs/REMOTE_MANAGEMENT.md) | 远程 OTA 与运维（MQTT、命令、配置/模型 OTA） |
-| [six_stream_inference/SIX_STREAM_INFERENCE_LATENCY_REMOTE_OPS_PLAN.md](docs/six_stream_inference/SIX_STREAM_INFERENCE_LATENCY_REMOTE_OPS_PLAN.md) | 六路独立推理实施方案 |
-| [LOW_LATENCY_SYNC_PLAN.md](docs/LOW_LATENCY_SYNC_PLAN.md) | 低延迟同步方案 |
-| [REMOTE_OTA_MANAGEMENT_PLAN.md](docs/REMOTE_OTA_MANAGEMENT_PLAN.md) | 远程 OTA 管理计划 |
+| [release/FINAL_RELEASE_MANIFEST_2026-08-02.md](docs/release/FINAL_RELEASE_MANIFEST_2026-08-02.md) | 最终发布产物、SHA256、打包命令和清理边界 |
+| [release/REL-001_FINAL_PROJECT_HANDOFF.md](docs/release/REL-001_FINAL_PROJECT_HANDOFF.md) | 项目收尾任务卡和交接范围 |
+| [src/edge_agent/README.md](src/edge_agent/README.md) | 板端远程运维代理源码、部署路径与验证方法 |
+| [learning/04_inference_scheduler_result_store.md](docs/learning/04_inference_scheduler_result_store.md) | 六路推理调度与结果隔离现状 |
+| [learning/07_remote_ops_ota.md](docs/learning/07_remote_ops_ota.md) | 远程运维与 OTA 现状 |
 | [AGENTS.md](AGENTS.md) | Agent 执行与监督规范 |
 | [lib/README.md](lib/README.md) | 第三方依赖说明 |
 
@@ -192,42 +245,60 @@ ffprobe -v error -rtsp_transport tcp \
 | `capture_to_select` | 采集→选帧延迟 | <100ms |
 | `total_e2e` | 端到端延迟 | <200ms |
 
-## 当前验收状态
+## 运维入口
 
-| 项目 | 状态 | 说明 |
-|------|------|------|
-| 六路视频采集 | ✓ 已完成 | 5路 RTSP + IMX415 |
-| 六路独立推理 | ✓ 已完成 | Person + PPE，EDF+DRR 调度 |
-| 2×3 画面合成 | ✓ 已完成 | 1920×1080@30 FPS |
-| 事件录像 | ✓ 已完成 | 预录/后录、容量管理 |
-| 本地监控 | ✓ 已完成 | MetricsCollector + HealthSupervisor |
-| Qt 本地监控 | ✓ 已完成 | `rk3568_monitor` |
-| 远程 OTA | △ 部分完成 | 命令通道已实现，ModelManager 热重绑定待接入 |
+| 命令 | 作用 |
+|------|------|
+| `./start_all.sh` | 幂等启动 rkaiq_3A、视频主程序和 Qt 面板 |
+| `./start_all.sh restart` | 重启视频主程序和 Qt 面板，保留已运行的 3A |
+| `./scripts/board/health_probe.sh` | 检查进程、IMX415 IQ/3A、指标文件、输出 RTSP 和 MQTT Broker |
+| `./scripts/board/stability_watch.sh 86400 300` | 24 小时稳定性采样，每 5 分钟留证据 |
+
+部署包会携带 `iqfiles/imx415_CMK-OT1522-FG3_CS-P1150-IRC-8M-FAU.json`，
+安装脚本和一键启动脚本都会确保它落到 `/etc/iqfiles/`，避免重新烧系统后 IMX415 3A 失效。
+
+当前 RK3568 单 NPU 的生产默认是低延迟轮转推理，不承诺每路每帧都跑 Person+PPE。
+调高检测频率应优先通过 `*_inference_interval_ms` 和模型/Batch 实验做 A/B，不能降低分辨率、
+码率、模型输入尺寸或跨路复用结果。
 
 ## 目录结构
 
 ```
 RK3568_workspace/
 ├── include/                    # 头文件
-│   ├── pipeline/               # 管线组件
+│   ├── core/                   # 有界队列、环形缓冲、流身份等基础设施
+│   ├── video/                  # 视频采集、编解码、同步、合成与输出
+│   ├── inference/              # 模型、调度、推理运行时、结果与后处理
+│   ├── platform/               # Rockchip RGA/RKNN/线程运行时适配
 │   ├── monitoring/             # 监控组件
+│   ├── network/                # MQTT 遥测与协议
+│   ├── storage/                # 事件录像与上传
 │   └── remote/                 # 远程管理组件
 ├── src/                        # 实现文件
-│   ├── pipeline/               # 管线实现
+│   ├── video/                  # 视频链路实现
+│   ├── inference/              # 推理链路实现
+│   ├── edge_agent/             # 板端远程运维代理 Python 源码
+│   ├── platform/               # 平台适配实现
 │   ├── monitoring/             # 监控实现
+│   ├── network/                # 遥测上传实现
+│   ├── storage/                # 录像与上传实现
 │   └── remote/                 # 远程管理实现
 ├── config/
 │   └── sensors.ini             # 核心配置
 ├── model/                      # RKNN 模型与标签
 ├── lib/                        # 第三方库
 ├── cmake/toolchains/           # 交叉编译工具链
-├── scripts/                    # 板端脚本
+├── scripts/
+│   ├── board/                  # RK3568 板端运行脚本
+│   └── wsl/                    # WSL 开发、构建、打包和验证脚本
 ├── systemd/                    # systemd unit
 ├── windows/                    # Windows MediaMTX 配置
 ├── wsl/                        # WSL MediaMTX 配置
 ├── cloud_server/               # 云端运维服务
 └── docs/                       # 详细文档
-    └── six_stream_inference/   # 六路推理专项文档
+    ├── learning/               # 现有管线与运维学习记录
+    ├── remote_ops/             # 远程运维与 OTA 专项记录
+    └── release/                # 最终交付清单和收尾任务卡
 ```
 
 ## 许可证

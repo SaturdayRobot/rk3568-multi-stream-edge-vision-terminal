@@ -12,6 +12,18 @@
 
 namespace monitoring {
 
+namespace {
+
+std::string formatRate(double value) {
+    std::ostringstream oss;
+    oss.setf(std::ios::fixed);
+    oss.precision(1);
+    oss << value;
+    return oss.str();
+}
+
+}  // namespace
+
 std::string HealthReport::toString() const {
     std::ostringstream oss;
 
@@ -77,7 +89,7 @@ HealthStatus HealthSupervisor::evaluateHealth() {
     HealthStatus status;
 
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::chrono::system_clock::now().time_since_epoch()).count();
     status.timestamp_ms = now_ms;
 
     // 检查 NPU 温度
@@ -138,9 +150,16 @@ HealthStatus HealthSupervisor::evaluateHealth() {
             }
         }
 
-        if (s.dropped_frames > 10000) {
+        const double drop_rate =
+            updateStreamDropRate(i, s.dropped_frames, now_ms);
+        if (drop_rate >= thresholds_.stream_drop_rate_critical_fps) {
+            status.criticals.push_back("Stream " + std::to_string(i + 1) +
+                " frame drop rate critical: " + formatRate(drop_rate) +
+                " fps (total=" + std::to_string(s.dropped_frames) + ")");
+        } else if (drop_rate >= thresholds_.stream_drop_rate_warning_fps) {
             status.warnings.push_back("Stream " + std::to_string(i + 1) +
-                " high frame drops: " + std::to_string(s.dropped_frames));
+                " frame drop rate high: " + formatRate(drop_rate) +
+                " fps (total=" + std::to_string(s.dropped_frames) + ")");
         }
 
         if (s.active) {
@@ -170,14 +189,54 @@ HealthStatus HealthSupervisor::evaluateHealth() {
     return status;
 }
 
+double HealthSupervisor::updateStreamDropRate(std::size_t index,
+                                              std::uint64_t dropped_frames,
+                                              std::int64_t now_ms) {
+    if (index >= stream_drop_rate_states_.size()) return 0.0;
+    auto& state = stream_drop_rate_states_[index];
+    if (!state.initialized || dropped_frames < state.dropped_frames) {
+        state.dropped_frames = dropped_frames;
+        state.timestamp_ms = now_ms;
+        state.initialized = true;
+        return 0.0;
+    }
+
+    const std::int64_t elapsed_ms = now_ms - state.timestamp_ms;
+    if (elapsed_ms < std::max<std::int64_t>(
+            1, thresholds_.stream_drop_rate_min_window_ms)) {
+        return 0.0;
+    }
+
+    const std::uint64_t delta = dropped_frames - state.dropped_frames;
+    state.dropped_frames = dropped_frames;
+    state.timestamp_ms = now_ms;
+    return 1000.0 * static_cast<double>(delta) /
+           static_cast<double>(elapsed_ms);
+}
+
 void HealthSupervisor::emitAlert(HealthLevel level, const std::string& message) {
-    if (level <= last_alert_level_) return;  // 不重复告警同等级或更低等级
+    std::function<void(HealthLevel, const std::string&)> callback;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    last_alert_level_ = level;
+        // 恢复健康后重置告警状态，使后续的新异常能够再次上报。
+        if (level == HealthLevel::Healthy) {
+            last_alert_level_ = HealthLevel::Healthy;
+            return;
+        }
 
-    if (alert_callback_) {
-        alert_callback_(level, message);
+        const bool first_alert = last_alert_level_ == HealthLevel::Unknown;
+        if (!first_alert && level <= last_alert_level_) {
+            return;
+        }
+
+        last_alert_level_ = level;
+        callback = alert_callback_;
+    }
+
+    // 回调可能访问其他模块，不能在持有内部互斥锁时调用。
+    if (callback) {
+        callback(level, message);
     }
 }
 
@@ -185,7 +244,7 @@ HealthReport HealthSupervisor::check() {
     HealthReport report;
 
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::chrono::system_clock::now().time_since_epoch()).count();
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -194,14 +253,15 @@ HealthReport HealthSupervisor::check() {
         report.inference = inference_metrics_;
         report.streams = streams_;
         report.timestamp_ms = now_ms;
+        last_report_ = report;
     }
 
-    // 触发告警
-    if (report.overall.level >= HealthLevel::Critical) {
+    if (report.overall.isHealthy()) {
+        emitAlert(HealthLevel::Healthy, {});
+    } else {
         emitAlert(report.overall.level, report.overall.message);
     }
 
-    last_report_ = report;
     return report;
 }
 
