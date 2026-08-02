@@ -13,6 +13,14 @@
 | 事件录像 | 预录/后录、60秒分片、容量与数量保留 |
 | 远程运维 | MQTT 命令通道、配置/模型/标签 OTA、诊断与回滚 |
 
+## 三端职责
+
+| 端 | 职责 | 关键路径 |
+|----|------|----------|
+| Windows 主机 | 采集 5 路可见光相机，通过 FFmpeg 推到本机 MediaMTX | `windows/` |
+| WSL/服务器 | 接收板端结果流，提供 WebRTC 预览、MQTT Broker 和 OTA 云端控制台 | `wsl/`、`cloud_server/` |
+| RK3568 板端 | 拉取 5 路 RTSP，采集 IMX415，执行推理、合成、编码、录像和遥测 | `src/`、`scripts/board/` |
+
 ## 系统架构
 
 ```
@@ -59,6 +67,9 @@
 +----------------+----------------+----------------+
 ```
 
+每个 tile、推理任务和检测结果都必须保留独立 `stream_id`。`camera2` 到 `camera5` 不能复用
+`camera1` 的检测结果，IMX415 也不是第六个 RTSP，而是独立 V4L2/DMA-BUF 摄像头链路。
+
 ## 快速开始
 
 ### 1. 环境要求
@@ -74,15 +85,15 @@
 
 ```bash
 # 配置（视频基线）
-cmake -S . -B build-aarch64 \
+cmake -S . -B build-aarch64-rk3568 \
   -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/rk3568-debian11.cmake \
   -DRK3568_SDK_ROOT=/path/to/rk3568_linux_sdk \
   -DCMAKE_BUILD_TYPE=Release \
   -DENABLE_MQTT=ON -DENABLE_REMOTE_MANAGEMENT=OFF
 
-cmake --build build-aarch64 -j$(nproc)
+cmake --build build-aarch64-rk3568 -j$(nproc)
 
-# 完整运维版本
+# 完整运维版本需要额外依赖，默认不作为生产基线开启
 cmake -S . -B build-aarch64-remote \
   -DENABLE_REMOTE_MANAGEMENT=ON ...
 ```
@@ -91,8 +102,11 @@ cmake -S . -B build-aarch64-remote \
 
 ```bash
 # 生成部署包
-DESTDIR=/tmp/stage cmake --install build-aarch64 --prefix /userdata/rk3568_inspection_terminal
+DESTDIR=/tmp/stage cmake --install build-aarch64-rk3568 --prefix /userdata/rk3568_inspection_terminal
 tar -C /tmp/stage/userdata -czf deploy/rk3568_inspection_terminal-debian11.tar.gz rk3568_inspection_terminal
+
+# 校验部署包
+sha256sum -c deploy/SHA256SUMS
 
 # 上传到板端
 scp deploy/rk3568_inspection_terminal-debian11.tar.gz root@192.168.137.2:/userdata/
@@ -161,7 +175,7 @@ data/                    # 必须为空，运行数据不进入版本包
 
 ```bash
 scripts/wsl/build_ota_package.sh \
-  --root staging-rk3568/userdata/rk3568_inspection_terminal \
+  --root <ota_app_root>/userdata/rk3568_inspection_terminal \
   --version 1.1.0 \
   --output deploy/rk3568-app-1.1.0.tar.gz
 ```
@@ -180,7 +194,7 @@ cd /userdata/rk3568_inspection_terminal
 # 实时日志
 tail -f /tmp/rk3568_app_live.log | grep -E 'RuntimeStats|FrameSync'
 
-# 最终流验证
+# 结果流验证
 ffprobe -v error -rtsp_transport tcp \
   -read_intervals %+10 -count_frames \
   rtsp://192.168.137.1:8554/result
@@ -224,8 +238,6 @@ ffprobe -v error -rtsp_transport tcp \
 | [DEPLOYMENT.md](docs/DEPLOYMENT.md) | 完整部署手册（网络、编译、配置、启动） |
 | [OPERATION.md](docs/OPERATION.md) | 运维与监控（验收、指标、故障处理） |
 | [REMOTE_MANAGEMENT.md](docs/REMOTE_MANAGEMENT.md) | 远程 OTA 与运维（MQTT、命令、配置/模型 OTA） |
-| [release/FINAL_RELEASE_MANIFEST_2026-08-02.md](docs/release/FINAL_RELEASE_MANIFEST_2026-08-02.md) | 最终发布产物、SHA256、打包命令和清理边界 |
-| [release/REL-001_FINAL_PROJECT_HANDOFF.md](docs/release/REL-001_FINAL_PROJECT_HANDOFF.md) | 项目收尾任务卡和交接范围 |
 | [src/edge_agent/README.md](src/edge_agent/README.md) | 板端远程运维代理源码、部署路径与验证方法 |
 | [learning/04_inference_scheduler_result_store.md](docs/learning/04_inference_scheduler_result_store.md) | 六路推理调度与结果隔离现状 |
 | [learning/07_remote_ops_ota.md](docs/learning/07_remote_ops_ota.md) | 远程运维与 OTA 现状 |
@@ -286,7 +298,9 @@ RK3568_workspace/
 ├── config/
 │   └── sensors.ini             # 核心配置
 ├── model/                      # RKNN 模型与标签
+├── iqfiles/                    # IMX415 IQ/3A 参数，不是 lib
 ├── lib/                        # 第三方库
+├── deploy/                     # 部署包和 SHA256 校验文件
 ├── cmake/toolchains/           # 交叉编译工具链
 ├── scripts/
 │   ├── board/                  # RK3568 板端运行脚本
@@ -297,8 +311,7 @@ RK3568_workspace/
 ├── cloud_server/               # 云端运维服务
 └── docs/                       # 详细文档
     ├── learning/               # 现有管线与运维学习记录
-    ├── remote_ops/             # 远程运维与 OTA 专项记录
-    └── release/                # 最终交付清单和收尾任务卡
+    └── remote_ops/             # 远程运维与 OTA 专项记录
 ```
 
 ## 许可证
